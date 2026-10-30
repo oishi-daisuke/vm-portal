@@ -14,6 +14,8 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-004 | architecture.md: 脅威モデル | - | - | n/a | - | n/a | - | 未着手 |
 | REQ-005 | permission-matrix: 全体 | - | - | n/a | n/a | - | n/a | 未着手 |
 | REQ-006 | permission-matrix: pve_minimum | - | - | - | n/a | n/a | n/a | 未着手 |
+| REQ-007 | dependencies.md | - | - | n/a | n/a | n/a | n/a | 未着手 |
+| REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 実装中 |
 | REQ-101 | vm.list, vm.status | - | - | - | - | - | - | 未着手 |
 | REQ-102 | vm.power | - | - | - | - | - | - | 未着手 |
 | REQ-103 | vm.console | - | - | - | - | - | - | 未着手 |

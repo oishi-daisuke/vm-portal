@@ -28,6 +28,8 @@ Proxmox VE 9.2 以降のみ。
 | [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
 | [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |
 | [docs/loop.md](docs/loop.md) | 開発ループの手順と実行制限 |
+| [docs/references.md](docs/references.md) | 参考にする類似プロジェクト |
+| [docs/dependencies.md](docs/dependencies.md) | 依存関係の一覧と SBOM の方針 |
 
 ## ライセンスと免責
 
