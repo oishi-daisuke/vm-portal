@@ -1,0 +1,35 @@
+# トレーサビリティ表
+
+V 字モデルの左側（要件、設計）と右側（テスト）の対応です。達成を示す表ではなく、対応を確認するための表です。実装やテストを追加する PR で同時に更新します。
+
+- **実装:** 実装したファイルのパス。未実装は `-`
+- **テスト列:** テストケース ID、未作成は `-`、該当しない場合は `n/a`
+- **状態:** 未着手、実装中、合格、見送り
+
+| 要件 | 設計（権限マトリクス、設計書） | 実装 | 単体 | 契約 | E2E | 認可 | 漏えい | 状態 |
+|---|---|---|---|---|---|---|---|---|
+| REQ-001 | architecture.md | - | - | n/a | - | - | n/a | 未着手 |
+| REQ-002 | permission-matrix: roles | - | - | n/a | - | - | n/a | 未着手 |
+| REQ-003 | architecture.md: 脅威モデル | - | - | n/a | - | - | - | 未着手 |
+| REQ-004 | architecture.md: 脅威モデル | - | - | n/a | - | n/a | - | 未着手 |
+| REQ-005 | permission-matrix: 全体 | - | - | n/a | n/a | - | n/a | 未着手 |
+| REQ-006 | permission-matrix: pve_minimum | - | - | - | n/a | n/a | n/a | 未着手 |
+| REQ-101 | vm.list, vm.status | - | - | - | - | - | - | 未着手 |
+| REQ-102 | vm.power | - | - | - | - | - | - | 未着手 |
+| REQ-103 | vm.console | - | - | - | - | - | - | 未着手 |
+| REQ-104 | vm.list, vm.status, vm.console | - | - | n/a | - | n/a | - | 未着手 |
+| REQ-201 | vm.create | - | - | - | - | - | - | 未着手 |
+| REQ-202 | vm.create | - | - | - | - | n/a | n/a | 未着手 |
+| REQ-203 | catalog.iso | - | - | - | - | - | - | 未着手 |
+| REQ-204 | vm.create | - | - | - | - | - | n/a | 未着手 |
+| REQ-205 | vm.create | - | - | - | - | - | n/a | 未着手 |
+| REQ-206 | catalog.network | - | - | - | - | - | - | 未着手 |
+| REQ-207 | vm.create: set_by_portal | - | - | - | n/a | - | - | 未着手 |
+| REQ-208 | vm.create | - | - | n/a | - | - | n/a | 未着手 |
+| REQ-209 | vm.delete | - | - | - | - | - | n/a | 未着手 |
+| REQ-301 | vm.snapshot.* | - | - | - | - | - | - | 未着手 |
+| REQ-302 | vm.backup.* | - | - | - | - | - | - | 未着手 |
+| REQ-303 | vm.ha.* | - | - | - | - | - | - | 未着手 |
+| REQ-304 | vm.affinity.* | - | - | - | - | - | - | 未着手 |
+| REQ-305 | vm.ha.read, vm.affinity.read, never_exposed | - | - | n/a | - | n/a | - | 未着手 |
+| REQ-306 | admin_only | - | n/a | - | n/a | - | n/a | 未着手 |

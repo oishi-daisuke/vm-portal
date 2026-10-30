@@ -1,0 +1,284 @@
+# 権限マトリクス（案）。人の承認なしに変更しない。
+#
+# evidence:
+#   schema        = PVE 9.2.3 と 9.2.13 の API スキーマの permissions で確認済み
+#   contract-test = スキーマに明記がない。実機の契約テストで最小権限を確定する
+#   portal-only   = PVE API を呼ばず、ポータルの DB だけで完結する
+version: 1
+status: proposal
+pve_minimum: "9.2"
+schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
+
+# ロールは葉（capability）の集合。利用者へはロールを割り当てる。
+roles:
+  step1-operator:
+    capabilities: [vm.list, vm.status, vm.power, vm.console]
+  step2-creator:
+    includes: [step1-operator]
+    capabilities: [vm.create, vm.delete, catalog.iso, catalog.network]
+  step3-manager:
+    includes: [step2-creator]
+    capabilities:
+      - vm.snapshot.read
+      - vm.snapshot.write
+      - vm.snapshot.rollback
+      - vm.backup.read
+      - vm.backup.run
+      - vm.backup.restore
+      - vm.backup.delete
+      - vm.ha.read
+      - vm.ha.write
+      - vm.affinity.read
+      - vm.affinity.write
+
+# PVE トークン。ACL は "/" の1か所のみ。有効なステップの権限だけを付与する。
+pve_tokens:
+  portal-vm:
+    privsep: true
+    acl_path: /
+    privileges_by_step:
+      1: [VM.Audit, VM.Console, VM.PowerMgmt]
+      2:
+        - VM.Allocate
+        - VM.Config.Disk
+        - VM.Config.CDROM
+        - VM.Config.CPU
+        - VM.Config.Memory
+        - VM.Config.Network
+        - VM.Config.HWType
+        - VM.Config.Options
+        - Datastore.AllocateSpace
+        - SDN.Use
+      3: [VM.Snapshot, VM.Snapshot.Rollback, VM.Backup]
+  portal-ha:
+    privsep: true
+    acl_path: /
+    enabled_from_step: 3
+    privileges_by_step:
+      3: [Sys.Audit, Sys.Console]
+    note: Sys.Console はノードのコンソール API にも使う権限のため、HA 操作の経路だけで読み込む。
+
+capabilities:
+  vm.list:
+    step: 1
+    requirements: [REQ-101, REQ-104]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/cluster/resources", params: {type: vm}}
+    pve_privileges: [VM.Audit]
+    evidence: schema
+    expose: [vmid, name, status]
+    hide: [node, pool, storage, tags, cpu, mem]
+    note: トークンは全 VM を参照できるため、所有権で必ず絞り込む。
+  vm.status:
+    step: 1
+    requirements: [REQ-101, REQ-104]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/status/current"}
+    pve_privileges: [VM.Audit]
+    evidence: schema
+    expose: [status, uptime]
+    hide: [node, pid, lock, qmpstatus]
+  vm.power:
+    step: 1
+    requirements: [REQ-102]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/start"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/shutdown"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/reboot"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/stop"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/reset"}
+    pve_privileges: [VM.PowerMgmt]
+    evidence: schema
+    expose: [操作の受付結果]
+    hide: [UPID, node]
+    deny_params: [migratedfrom, stateuri, force-cpu, machine, targetstorage]
+  vm.console:
+    step: 1
+    requirements: [REQ-103, REQ-104]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/vncproxy", params: {websocket: 1}}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/vncwebsocket"}
+    pve_privileges: [VM.Console]
+    evidence: contract-test
+    expose: [ポータルの WebSocket]
+    hide: [vncticket, port, node]
+    note: トークンで vncwebsocket を開けるかは未確認。最初のスパイクで確定する。
+
+  vm.create:
+    step: 2
+    requirements: [REQ-201, REQ-202, REQ-204, REQ-205, REQ-207, REQ-208]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu"}
+    pve_privileges: [VM.Allocate, Datastore.AllocateSpace, SDN.Use]
+    pve_privileges_to_confirm:
+      - VM.Config.Disk
+      - VM.Config.CDROM
+      - VM.Config.CPU
+      - VM.Config.Memory
+      - VM.Config.Network
+      - VM.Config.HWType
+      - VM.Config.Options
+    evidence: contract-test
+    user_input: [vmid, name, iso_id, disks, memory_mb, network_id]
+    set_by_portal: [node, storage, bridge, tag, cores, cpu, machine, ostype, scsihw, nic_model, boot]
+    deny_params: [args, hookscript, "hostpci[n]", "usb[n]", "serial[n]", "parallel[n]", efidisk0, tpmstate0, cicustom, archive, pool, start]
+  vm.delete:
+    step: 2
+    requirements: [REQ-209]
+    token: portal-vm
+    api:
+      - {method: DELETE, path: "/nodes/{node}/qemu/{vmid}"}
+    pve_privileges: [VM.Allocate]
+    evidence: schema
+    deny_params: [skiplock]
+  catalog.iso:
+    step: 2
+    requirements: [REQ-203]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/nodes/{node}/storage/{storage}/content", params: {content: iso}}
+    pve_privileges: [Datastore.AllocateSpace]
+    evidence: schema
+    expose: [iso_id, 表示名]
+    hide: [volid, storage, node]
+  catalog.network:
+    step: 2
+    requirements: [REQ-206]
+    token: none
+    api: []
+    pve_privileges: []
+    evidence: portal-only
+    expose: [network_id, 表示名]
+    hide: [bridge, tag]
+    note: テナントごとの許可一覧をポータルの DB で管理する。
+
+  vm.snapshot.read:
+    step: 3
+    requirements: [REQ-301]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/snapshot"}
+    pve_privileges: [VM.Audit]
+    evidence: schema
+  vm.snapshot.write:
+    step: 3
+    requirements: [REQ-301]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/snapshot"}
+      - {method: DELETE, path: "/nodes/{node}/qemu/{vmid}/snapshot/{snapname}"}
+    pve_privileges: [VM.Snapshot]
+    evidence: schema
+  vm.snapshot.rollback:
+    step: 3
+    requirements: [REQ-301]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/rollback"}
+    pve_privileges: [VM.Snapshot.Rollback]
+    evidence: schema
+  vm.backup.read:
+    step: 3
+    requirements: [REQ-302]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/nodes/{node}/storage/{storage}/content", params: {content: backup}}
+    pve_privileges: [Datastore.AllocateSpace]
+    evidence: schema
+    expose: [backup_id, 作成日時, サイズ]
+    hide: [volid, storage, node]
+    note: VM ID で絞り込むだけでなく、応答も所有権で検証する。
+  vm.backup.run:
+    step: 3
+    requirements: [REQ-302]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/vzdump"}
+    pve_privileges: [VM.Backup, Datastore.AllocateSpace]
+    evidence: schema
+    set_by_portal: [storage, mode, compress]
+    deny_params: [tmpdir, dumpdir, script, job-id, prune-backups, bwlimit, performance, ionice, stop, all, exclude]
+  vm.backup.restore:
+    step: 3
+    requirements: [REQ-302]
+    token: portal-vm
+    api:
+      - {method: POST, path: "/nodes/{node}/qemu", params: {archive: 所有権を検証したバックアップ, force: 1}}
+    pve_privileges: [VM.Backup]
+    pve_privileges_to_confirm: [Datastore.AllocateSpace, SDN.Use]
+    evidence: contract-test
+    note: 同じ VM への上書きリストアに限る。他 VM のバックアップは指定できない。
+  vm.backup.delete:
+    step: 3
+    requirements: [REQ-302]
+    token: portal-vm
+    api:
+      - {method: DELETE, path: "/nodes/{node}/storage/{storage}/content/{volume}"}
+    pve_privileges: [Datastore.AllocateSpace, VM.Backup]
+    evidence: schema
+  vm.ha.read:
+    step: 3
+    requirements: [REQ-303, REQ-305]
+    token: portal-ha
+    api:
+      - {method: GET, path: "/cluster/ha/resources/{sid}"}
+    pve_privileges: [Sys.Audit]
+    evidence: schema
+    expose: [enabled]
+    hide: [node, group, state の詳細]
+  vm.ha.write:
+    step: 3
+    requirements: [REQ-303]
+    token: portal-ha
+    api:
+      - {method: POST, path: "/cluster/ha/resources", params: {sid: "vm:{vmid}"}}
+      - {method: DELETE, path: "/cluster/ha/resources/{sid}"}
+    pve_privileges: [Sys.Console]
+    evidence: schema
+    note: 無効化の前に、対象 VM を含むアフィニティルールを更新または削除する。
+  vm.affinity.read:
+    step: 3
+    requirements: [REQ-304, REQ-305]
+    token: portal-ha
+    api:
+      - {method: GET, path: "/cluster/ha/rules", params: {type: resource-affinity}}
+    pve_privileges: [Sys.Audit]
+    evidence: schema
+    expose: [rule_id, vmids, affinity]
+    hide: [他テナントのルール, node-affinity ルール]
+  vm.affinity.write:
+    step: 3
+    requirements: [REQ-304]
+    token: portal-ha
+    api:
+      - {method: POST, path: "/cluster/ha/rules", params: {type: resource-affinity}}
+      - {method: PUT, path: "/cluster/ha/rules/{rule}"}
+      - {method: DELETE, path: "/cluster/ha/rules/{rule}"}
+    pve_privileges: [Sys.Console]
+    evidence: schema
+    user_input: [vmids, affinity]
+    allowed_values: {affinity: [positive, negative]}
+    note: resources は同じテナントの HA 有効な VM のみ。ルール ID はポータルが採番する。
+
+# 基盤側で管理者が設定する（ポータルからは変更しない）
+admin_only:
+  - {setting: "CRS: ha=dynamic, ha-auto-rebalance=1", api: "PUT /cluster/options", privilege: Sys.Modify, requirement: REQ-306}
+  - {setting: 定期バックアップジョブ, api: "POST /cluster/backup", privilege: Sys.Modify}
+
+# どのロールにも渡さない
+never_exposed:
+  - /nodes/{node}/network への変更
+  - /storage への変更
+  - /access 配下
+  - /cluster/firewall と VM ファイアウォール
+  - /nodes/{node}/termproxy、vncshell、spiceshell
+  - /cluster/ha/resources/{sid}/migrate と relocate
+  - /cluster/ha/rules の node-affinity
+  - /nodes/{node}/qemu/{vmid}/migrate
+  - /nodes/{node}/qemu/{vmid}/monitor
+  - /nodes/{node}/qemu/{vmid}/agent 配下

@@ -1,0 +1,36 @@
+# vm-portal
+
+Proxmox VE の API を中継し、利用者に見せる機能と情報を抽象化するセルフサービスポータルです。
+
+**状態: 設計中。** 動作するコードはまだありません。
+
+## 段階
+
+| ステップ | 利用者ができること | 状態 |
+|---|---|---|
+| 1 | 構築済み VM の noVNC コンソールと電源操作 | 設計中 |
+| 2 | 1 に加えて VM の作成 | 設計中 |
+| 3 | 2 に加えてスナップショット、バックアップ、HA、アフィニティ | 設計中 |
+
+ネットワーク、ストレージ、ホストの管理権限は渡しません。そこまで必要な利用者には、Proxmox VE 自体を IaaS 上で貸し出す方が適切と考え、対象外にしています。
+
+## 対応バージョン
+
+Proxmox VE 9.2 以降のみ。
+
+## 文書
+
+| 文書 | 内容 |
+|---|---|
+| [docs/requirements.md](docs/requirements.md) | 要件と各ステップの境界 |
+| [docs/architecture.md](docs/architecture.md) | 構成、脅威モデル、検証環境 |
+| [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（案） |
+| [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
+| [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |
+| [docs/loop.md](docs/loop.md) | 開発ループの手順と実行制限 |
+
+## ライセンスと免責
+
+[MIT License](LICENSE) で公開します。自由に利用できますが、**無保証であり、作者は利用によって生じた問題に責任を負いません。**
+
+このポータルは PVE に対して強い権限を持ちます。導入前に [脅威モデル](docs/architecture.md#脅威モデル) を確認してください。
