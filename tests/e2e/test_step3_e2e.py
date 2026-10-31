@@ -106,7 +106,7 @@ def test_step3_lifecycle(page, origin, step3, internal_words, env):
     pve = env["PVE_SSH_TARGET"]
     captured = []
     errors = []
-    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    page.on("console", lambda m: errors.append(f"{m.text} {m.location.get('url')}") if m.type == "error" else None)
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("response", lambda r: captured.append(f"{r.url}\n{r.text()}") if "/api/" in r.url else None)
     # 危険な操作の確認は、すべて同意する
@@ -228,7 +228,8 @@ def test_step3_lifecycle(page, origin, step3, internal_words, env):
             assert word not in text, word
     unexpected = [
         error for error in errors
-        if not any(f"status of {code}" in error for code in (401, 403, 409))
+        # favicon はブラウザが自動で要求する
+        if "/favicon.ico" not in error and not any(f"status of {code}" in error for code in (401, 403, 409))
     ]
     assert unexpected == [], unexpected
     admin(f"tenant-mode 1 --tenant {TENANT}")
