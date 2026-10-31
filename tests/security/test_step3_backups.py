@@ -204,6 +204,40 @@ def test_restore_forgets_snapshots(login, step3):
     assert step3.snapshots(OWN, fake_uuid(OWN)) == []
 
 
+def test_vm_stays_visible_while_restoring(login, step3, fake_pve):
+    # リストアの間は PVE の設定から固有値が消える。別の VM に入れ替わったと判断しない
+    carol = login("carol")
+    run(carol, step3)
+    backup_id = items(carol)[0]["id"]
+    fake_pve.operation_stays_running = True
+    assert carol.post(f"/api/vms/{OWN}/backups/{backup_id}/restore").status_code == 202
+    fake_pve.config_blanked.add(OWN)
+
+    row = next(vm for vm in carol.get("/api/vms").json() if vm["vmid"] == OWN)
+    assert (row["status"], row["name"]) == ("restoring", "own-vm")
+    snapshots = carol.get(f"/api/vms/{OWN}/snapshots")
+    assert (snapshots.status_code, snapshots.json()["busy"]) == (200, True)
+    backups = carol.get(f"/api/vms/{OWN}/backups")
+    assert (backups.status_code, backups.json()["busy"]) == (200, True)
+    assert [item["id"] for item in backups.json()["items"]] == [backup_id]
+    assert carol.get(f"/api/vms/{OWN}/ha").status_code == 200
+    # 操作は受け付けない
+    assert carol.post(f"/api/vms/{OWN}/power", json={"action": "start"}).status_code == 404
+    assert carol.post(f"/api/vms/{OWN}/backups").status_code == 404
+    assert carol.delete(f"/api/vms/{OWN}").status_code == 404
+    assert OWN in fake_pve.vms
+
+
+def test_restoring_state_is_not_visible_to_other_tenant(login, step3, fake_pve):
+    carol, bob = login("carol"), login("bob")
+    run(carol, step3)
+    backup_id = items(carol)[0]["id"]
+    fake_pve.operation_stays_running = True
+    assert carol.post(f"/api/vms/{OWN}/backups/{backup_id}/restore").status_code == 202
+    assert OWN not in [vm["vmid"] for vm in bob.get("/api/vms").json()]
+    assert bob.get(f"/api/vms/{OWN}/snapshots").status_code == 404
+
+
 def test_failed_restore_keeps_snapshot_records(login, step3, fake_pve):
     carol = login("carol")
     assert carol.post(f"/api/vms/{OWN}/snapshots", json={"name": "s"}).status_code == 202
@@ -387,7 +421,7 @@ def test_list_contains_only_public_fields(login, step3):
     carol = login("carol")
     run(carol, step3)
     body = carol.get(f"/api/vms/{OWN}/backups").json()
-    assert set(body) == {"items", "limit", "capacity"}
+    assert set(body) == {"items", "limit", "busy", "capacity"}
     assert set(body["items"][0]) == {"id", "created_at", "size_bytes", "state"}
 
 

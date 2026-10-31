@@ -32,7 +32,7 @@ from .console import (
     greet_browser,
     relay,
 )
-from .db import ASSIGNED, CREATED, CREATING, DELETING, READY, Database, User
+from .db import ASSIGNED, CREATED, CREATING, DELETING, READY, RESTORING, Database, User
 from .matrix import load_matrix
 from .profile import MAX_DISK_GB, MAX_DISKS, MAX_MEMORY_MB, MIN_MEMORY_MB, VM_NAME, choose_node, create_params
 from .pve import (
@@ -94,7 +94,7 @@ class CreateVmRequest(StrictModel):
 
 
 VmId = Annotated[int, FastApiPath(ge=100, le=999_999_999)]
-PUBLIC_STATUSES = {"running", "stopped", "paused", CREATING, DELETING}
+PUBLIC_STATUSES = {"running", "stopped", "paused", CREATING, DELETING, RESTORING}
 
 
 def _public_status(status):
@@ -285,9 +285,15 @@ async def list_vms(request: Request):
         {"vmid": vmid, "name": row["name"], "status": row["state"], **extra(vmid)}
         for vmid, row in owned.items() if row["state"] != READY
     ]
+    # リストアの間は PVE の設定から固有値が消えるため、照合せずに状態だけを示す
+    restoring = state.db.restoring_vms(actor.user.tenant_id) & set(owned)
+    result += [
+        {"vmid": vmid, "name": owned[vmid]["name"], "status": RESTORING, **extra(vmid)}
+        for vmid in restoring if owned[vmid]["state"] == READY
+    ]
     vms = [
         vm for vm in await state.pve.list_vms()
-        if vm.get("vmid") in owned and owned[vm["vmid"]]["state"] == READY
+        if vm.get("vmid") in owned and owned[vm["vmid"]]["state"] == READY and vm["vmid"] not in restoring
     ]
     configs = await asyncio.gather(
         *(state.pve.vm_config(vm["vmid"], node=vm["node"]) for vm in vms), return_exceptions=True,

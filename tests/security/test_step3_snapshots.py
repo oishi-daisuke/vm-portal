@@ -254,6 +254,13 @@ def test_second_operation_is_refused_while_busy(login, step3, fake_pve):
     assert (response.status_code, response.json()) == (409, {"error": "busy"})
 
 
+def test_list_reports_busy_while_operation_runs(login, step3, fake_pve):
+    carol = login("carol")
+    fake_pve.operation_stays_running = True
+    assert create(carol).status_code == 202
+    assert carol.get(f"/api/vms/{OWN}/snapshots").json()["busy"] is True
+
+
 def test_vm_delete_is_refused_while_busy(login, step3, fake_pve):
     carol = login("carol")
     fake_pve.operation_stays_running = True
@@ -306,7 +313,8 @@ def test_list_contains_only_public_fields(login, step3):
     create(carol, "visible")
     assert settled(step3)
     body = carol.get(f"/api/vms/{OWN}/snapshots").json()
-    assert set(body) == {"items", "limit"}
+    assert set(body) == {"items", "limit", "busy"}
+    assert body["busy"] is False
     assert set(body["items"][0]) == {"id", "name", "created_at", "state"}
 
 

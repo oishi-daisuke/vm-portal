@@ -315,6 +315,19 @@ def test_admin_cli_cannot_unassign_vm_with_backups_until_purged(db):
         admin.run(["backup-purge", "9001"], db, matrix, pve)
 
 
+def test_admin_cli_clears_rule_record_before_unassign(db, capsys):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    db.save_rule("vp0123456789abcdef", db.tenant_id("tenant-a"), "positive", [9001, 9003])
+    with pytest.raises(SystemExit, match="関連するデータ"):
+        admin.run(["vm-unassign", "9001"], db, matrix, pve)
+    admin.run(["vm-rule-clear", "9001"], db, matrix, pve)
+    assert "vp0123456789abcdef" in capsys.readouterr().out
+    admin.run(["vm-unassign", "9001"], db, matrix, pve)
+    with pytest.raises(SystemExit, match="対象がありません"):
+        admin.run(["vm-rule-clear", "9003"], db, matrix, pve)
+
+
 # モード
 def mode_of(db, name):
     return next(t["mode"] for t in db.tenants() if t["name"] == name)

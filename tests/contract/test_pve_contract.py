@@ -89,7 +89,7 @@ def test_token_cannot_exceed_approved_privileges(pve_factory, test_vm):
             for method, path, data in (
                 ("POST", f"/nodes/{node}/termproxy", None),
                 ("POST", f"/nodes/{node}/qemu/{test_vm}/migrate", {"target": node}),
-                ("POST", f"/nodes/{node}/qemu/{test_vm}/snapshot", {"snapname": "contract"}),
+                ("POST", f"/nodes/{node}/qemu/{test_vm}/clone", {"newid": test_vm + 1}),
                 ("POST", "/access/users", {"userid": "contract@pve"}),
                 ("POST", "/storage", {"storage": "contract", "type": "dir", "path": "/tmp/contract"}),
             ):

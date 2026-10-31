@@ -126,6 +126,8 @@ class FakePve:
         self.ha_times_out = False
         self.ha_held = {"Sys.Audit": 0, "Sys.Console": 0}
         self.snapshots = {}
+        # リストアの間の PVE の設定。固有値が消え、ロックだけが残る
+        self.config_blanked = set()
         self.backups = []
         self.backup_extra_volume = False
         self.volume_delete_fails = False
@@ -195,6 +197,8 @@ class FakePve:
             vmid = int(parts[3])
             if vmid not in self.vms:
                 return httpx.Response(500, json={"errors": f"no config on {SECRET_NODE}"})
+            if vmid in self.config_blanked:
+                return httpx.Response(200, json={"data": {"lock": "create", "digest": "secret-digest"}})
             lock = {"lock": "create"} if self.create_stays_locked else {}
             return httpx.Response(200, json={"data": {
                 **lock, "name": self.vms[vmid]["name"], "memory": 1024,

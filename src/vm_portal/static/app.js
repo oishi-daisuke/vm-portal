@@ -1,10 +1,18 @@
+import { initProtection, protectButton, updateProtection } from "/protection.js";
+
 const $ = (id) => document.getElementById(id);
 
-const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中" };
+const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中", restoring: "リストア中" };
 const CREATE_ERRORS = {
   vmid_in_use: "この VM ID はすでに使われています。",
   invalid_request: "入力内容を確認してください。",
   not_configured: "作成の設定が完了していません。管理者に連絡してください。",
+};
+const DELETE_ERRORS = {
+  not_deletable: "この仮想マシンは削除できません。",
+  must_be_stopped: "停止してから削除してください。",
+  busy: "別の処理を実行中です。終わってから削除してください。",
+  needs_admin: "確認が必要なディスクがあるため削除できません。管理者に連絡してください。",
 };
 const POWER_ACTIONS = [
   { action: "start", label: "起動", when: ["stopped", "paused"] },
@@ -35,6 +43,7 @@ function showMessage(text) {
 function showLogin() {
   $("login").hidden = false;
   $("vms").hidden = true;
+  $("affinity").hidden = true;
   $("account").hidden = true;
 }
 
@@ -115,10 +124,15 @@ function deleteButton(vm) {
   button.disabled = vm.status !== "stopped";
   button.addEventListener("click", async () => {
     if (!confirm(`${vm.name || vm.vmid}: 仮想マシンとディスクを削除します。元に戻せません。`)) return;
-    const response = await api(`/api/vms/${vm.vmid}`, { method: "DELETE" });
+    let response = await api(`/api/vms/${vm.vmid}`, { method: "DELETE" });
+    let error = response.ok ? {} : await response.json().catch(() => ({}));
+    if (error.error === "has_backups") {
+      if (!confirm(`${vm.name || vm.vmid}: バックアップも一緒に削除します。元に戻せません。`)) return;
+      response = await api(`/api/vms/${vm.vmid}?delete_backups=true`, { method: "DELETE" });
+      error = response.ok ? {} : await response.json().catch(() => ({}));
+    }
     if (response.status === 401) return showLogin();
-    const messages = { 403: "この仮想マシンは削除できません。", 409: "停止してから削除してください。" };
-    showMessage(response.ok ? `${vm.vmid}: 削除を受け付けました。` : `${vm.vmid}: ${messages[response.status] || "削除に失敗しました。"}`);
+    showMessage(response.ok ? `${vm.vmid}: 削除を受け付けました。` : `${vm.vmid}: ${DELETE_ERRORS[error.error] || "削除に失敗しました。"}`);
     loadVms();
   });
   return button;
@@ -148,7 +162,7 @@ function vmRow(vm) {
 
   const actions = document.createElement("div");
   actions.className = "actions";
-  if (vm.status === "creating" || vm.status === "deleting") {
+  if (["creating", "deleting", "restoring"].includes(vm.status)) {
     row.insertCell().append(actions);
     return row;
   }
@@ -162,6 +176,7 @@ function vmRow(vm) {
     link.addEventListener("click", () => window.open(`/console.html?vmid=${vm.vmid}`, `console-${vm.vmid}`));
     actions.append(link);
   }
+  if (vm.protectable) actions.append(protectButton(vm));
   if (capabilities.includes("vm.delete")) actions.append(deleteButton(vm));
   row.insertCell().append(actions);
   return row;
@@ -189,9 +204,10 @@ async function loadVms() {
   $("vm-rows").replaceChildren(...vms.map(vmRow));
   $("vm-table").hidden = vms.length === 0;
   $("empty").hidden = vms.length !== 0;
+  updateProtection(capabilities, vms);
   // 作成中、削除中、状態が不明の VM があれば、確定するまで一覧を更新する
   clearTimeout(refreshTimer);
-  if (vms.some((vm) => ["creating", "deleting", "unknown"].includes(vm.status))) {
+  if (vms.some((vm) => ["creating", "deleting", "restoring", "unknown"].includes(vm.status))) {
     refreshTimer = setTimeout(loadVms, 3000);
   }
 }
@@ -286,4 +302,5 @@ $("refresh").addEventListener("click", () => {
   loadVms();
 });
 
+initProtection({ api, showLogin, showMessage, loadVms });
 start();
