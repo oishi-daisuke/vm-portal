@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 import httpx
 
 from vm_portal.config import Settings
-from vm_portal.console import RFB_VERSION, vnc_response
+from vm_portal.console import CONSOLE_NAME, RFB_VERSION, vnc_response
 from vm_portal.matrix import load_matrix
 from vm_portal.pve import PveClient
 
@@ -22,7 +22,11 @@ TOKEN_SECRET = "00000000-test-secret-0000"
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
 CHALLENGE = bytes(range(16))
-SERVER_DATA = b"SERVER-FRAME"
+# ブラウザが受け取る ServerInit。VM 名は固定の値に置き換わる
+SCREEN = struct.pack(">HH", 640, 480) + bytes(range(16))
+SERVER_DATA = SCREEN + struct.pack(">I", len(CONSOLE_NAME)) + CONSOLE_NAME
+VM_NAME_IN_VNC = b"QEMU (secret-vm-name)"
+FRAME = b"SERVER-FRAME"
 
 
 class FakeVncServer:
@@ -36,6 +40,7 @@ class FakeVncServer:
         self.received = []
         self.auth_ok = None
         self.closed = False
+        self.sent_server_init = False
 
     def _queue(self):
         if self.outgoing is None:
@@ -61,7 +66,12 @@ class FakeVncServer:
             queue.put_nowait(struct.pack(">I", 0 if self.auth_ok else 1))
         else:
             self.received.append(data)
-            queue.put_nowait(SERVER_DATA)
+            if self.sent_server_init:
+                queue.put_nowait(FRAME)
+            else:
+                # QEMU と同じく、実際の VM 名を入れて返す
+                self.sent_server_init = True
+                queue.put_nowait(SCREEN + struct.pack(">I", len(VM_NAME_IN_VNC)) + VM_NAME_IN_VNC)
 
     async def close(self):
         self.closed = True
@@ -86,6 +96,7 @@ class FakePve:
         self.containers = {9003: {"name": "a-container", "status": "running"}}
         self.templates = {9004: {"name": "a-template", "status": "stopped"}}
         self.uuids = {}
+        self.created_at = 0x7000_0000
         self.create_fail = False
         self.create_silently_fails = False
         self.create_stays_locked = False
@@ -145,7 +156,8 @@ class FakePve:
                 return httpx.Response(500, json={"errors": f"no config on {SECRET_NODE}"})
             lock = {"lock": "create"} if self.create_stays_locked else {}
             return httpx.Response(200, json={"data": {
-                **lock, "name": self.vms[vmid]["name"], "memory": 1024, "scsi0": f"{SECRET_STORAGE}:vm-disk",
+                **lock, "name": self.vms[vmid]["name"], "memory": 1024,
+                "meta": f"creation-qemu=11.1.3,ctime={self.created_at}", "scsi0": f"{SECRET_STORAGE}:vm-disk",
                 "net0": "virtio,bridge=vmbr-secret", "tags": self.vms[vmid].get("tags", "internal-tag"),
                 "smbios1": f"uuid={self.uuids.get(vmid, fake_uuid(vmid))}",
             }})

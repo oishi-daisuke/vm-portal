@@ -496,10 +496,43 @@ def test_admin_cli_rejects_unknown_role_and_short_password(db, monkeypatch):
     ["user-roles", "nobody", "--role", "step1-operator"],
 ])
 def test_admin_cli_fails_without_target(db, command):
-    before = len(db.audit_entries())
     with pytest.raises(SystemExit):
         admin.run(command, db, load_matrix(MATRIX), FakeAccess())
-    assert len(db.audit_entries()) == before
+    assert [e["result"] for e in db.audit_entries()] == ["requested", "failed"]
+
+
+def test_admin_cli_records_before_changing(db, monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "audit", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        admin.run(["tenant-mode", "2", "--all"], db, load_matrix(MATRIX), FakeAccess())
+    assert mode_of(db, "tenant-a") == 1
+
+
+def test_lowering_mode_survives_unexpected_privilege_error(db, capsys):
+    class Broken(FakeAccess):
+        def privileges(self):
+            raise FileNotFoundError("ca.pem")
+
+    db.set_tenant_mode("tenant-a", 2)
+    admin.run(["tenant-mode", "1", "--tenant", "tenant-a"], db, load_matrix(MATRIX), Broken())
+    assert mode_of(db, "tenant-a") == 1
+    assert db.audit_entries()[-1]["result"] == "mode=1"
+
+
+def test_vm_assign_refuses_vm_in_other_tenant_range(db):
+    db.set_tenant_range("tenant-b", 9020, 9029)
+    with pytest.raises(SystemExit, match="他のテナント"):
+        admin.run(["vm-assign", "9025", "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())
+
+
+def test_range_refuses_vm_bound_to_user(db):
+    matrix = load_matrix(MATRIX)
+    admin.run(["desktop-bind", "alice", "9001"], db, matrix, FakeAccess())
+    with pytest.raises(SystemExit, match="ものではない VM"):
+        admin.run(["tenant-range", "tenant-a", "9000", "9009"], db, matrix, FakeAccess(existing={9001}))
 
 
 def test_admin_cli_refuses_infrastructure_vm_and_missing_vm(db):

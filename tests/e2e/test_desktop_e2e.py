@@ -45,7 +45,11 @@ def test_login_goes_straight_to_desktop_and_starts_vm(page, origin, desktop, env
     captured = []
     frames = []
     page.on("response", lambda r: captured.append(f"{r.url}\n{r.text()}") if "/api/" in r.url else None)
-    page.on("websocket", lambda ws: frames.append(ws.url))
+    def watch_socket(ws):
+        frames.append(ws.url)
+        ws.on("framereceived", lambda data: frames.append(data if isinstance(data, str) else data.decode("latin-1")))
+
+    page.on("websocket", watch_socket)
 
     page.goto(origin)
     page.get_by_label("ユーザー名").fill(USER)
