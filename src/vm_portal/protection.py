@@ -2,7 +2,8 @@
 import asyncio
 import logging
 import time
-from typing import Annotated
+import secrets
+from typing import Annotated, Literal
 
 from fastapi import Path as FastApiPath
 from fastapi import Request
@@ -19,10 +20,21 @@ ItemId = Annotated[str, FastApiPath(pattern=r"^[0-9a-f]{16}$")]
 # 表示名は PVE へ渡さない。画面は textContent で表示する
 DISPLAY_NAME = r"^[^\x00-\x1f\x7f]{1,40}$"
 LIMIT_CODES = {"snapshot_limit", "backup_limit", "backup_capacity"}
+RuleId = Annotated[str, FastApiPath(pattern=r"^vp[0-9a-f]{16}$")]
+MAX_RULE_VMS = 8
 
 
 class SnapshotRequest(StrictModel):
     name: Annotated[str, Field(pattern=DISPLAY_NAME)]
+
+
+class HaRequest(StrictModel):
+    enabled: bool
+
+
+class RuleRequest(StrictModel):
+    vmids: Annotated[list[Annotated[int, Field(ge=100, le=999_999_999)]], Field(min_length=2, max_length=MAX_RULE_VMS)]
+    affinity: Literal["positive", "negative"]
 
 
 def _protectable(request, vmid):
@@ -359,3 +371,216 @@ async def delete_backups_then_vm(state, row, backups, actor_name):
         return
     state.db.set_task(vmid, reservation, upid)
     await _finish_delete(state, {**row, "task_upid": upid}, actor_name)
+
+
+def _ha_client(state):
+    if state.pve_ha is None:
+        raise ApiError(503, "not_configured")
+    return state.pve_ha
+
+
+@routes.secured("GET", "/api/vms/{vmid}/ha", "vm.ha.read")
+async def read_ha(vmid: VmId, request: Request):
+    actor = _protectable(request, vmid)
+    state = request.app.state
+    ha = _ha_client(state)
+    try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
+    except VmNotFound:
+        raise ApiError(404, "not_found") from None
+    return {"enabled": vmid in await ha.ha_vmids()}
+
+
+@routes.secured("PUT", "/api/vms/{vmid}/ha", "vm.ha.write")
+async def write_ha(vmid: VmId, body: HaRequest, request: Request):
+    actor = _protectable(request, vmid)
+    state = request.app.state
+    ha = _ha_client(state)
+    audit = _auditor(request, actor, "vm.ha.enable" if body.enabled else "vm.ha.disable", vmid)
+    audit("requested")
+    result = "failed"
+    try:
+        # HA の設定はクラスタで 1 つ。ルールとの確認と変更の間に、他の変更を挟まない
+        async with state.ha_lock:
+            await _verify_identity(state, actor.user.tenant_id, vmid)
+            if state.db.operation(vmid):
+                result = "busy"
+                raise ApiError(409, "busy")
+            await _forget_stale_rules(state, actor.user.tenant_id)
+            enabled = vmid in await ha.ha_vmids()
+            if body.enabled and not enabled:
+                # 電源の状態に合わせる。既定の started では、停止中の VM が起動する
+                status = (await state.pve.vm_status(vmid)).get("status")
+                await ha.enable_ha(vmid, "stopped" if status == "stopped" else "started")
+            elif enabled and not body.enabled:
+                if state.db.rule_of_vm(vmid):
+                    result = "in_rule"
+                    raise ApiError(409, "in_rule")
+                await ha.disable_ha(vmid)
+        result = "ok"
+    except VmNotFound:
+        result = "not_found"
+        raise ApiError(404, "not_found") from None
+    finally:
+        audit(result)
+    return {"enabled": body.enabled}
+
+
+async def _forget_stale_rules(state, tenant_id):
+    """管理者が PVE で消したルールを記録から外す。"""
+    present = await state.pve_ha.affinity_rule_ids()
+    for rule in state.db.rules(tenant_id):
+        if rule["id"] not in present:
+            state.db.delete_rule(rule["id"])
+
+
+def _public_rule(rule):
+    return {"id": rule["id"], "vmids": rule["vmids"], "affinity": rule["affinity"]}
+
+
+@routes.secured("GET", "/api/affinity-rules", "vm.affinity.read")
+async def list_rules(request: Request):
+    actor = request.state.actor
+    state = request.app.state
+    _ha_client(state)
+    async with state.ha_lock:
+        await _forget_stale_rules(state, actor.user.tenant_id)
+        return {"items": [_public_rule(rule) for rule in state.db.rules(actor.user.tenant_id)]}
+
+
+def _check_rule_shape(state, body):
+    """PVE へ問い合わせる前に、入力だけで分かる問題を拒否する。"""
+    if len(set(body.vmids)) != len(body.vmids):
+        raise ApiError(400, "invalid_request")
+    # negative のルールはノードより多い VM を分けられず、PVE で無効になる
+    if body.affinity == "negative" and len(body.vmids) > len(state.settings.vm_nodes):
+        raise ApiError(400, "too_many_vms")
+
+
+async def _check_rule_vms(request, body, rule_id=None):
+    """全ての VM が自テナントの、ポータルで作成した HA 有効な VM であることを確かめる。"""
+    actor = request.state.actor
+    state = request.app.state
+    for vmid in body.vmids:
+        _protectable(request, vmid)
+    try:
+        for vmid in body.vmids:
+            await _verify_identity(state, actor.user.tenant_id, vmid)
+    except VmNotFound:
+        raise ApiError(404, "not_found") from None
+    if not set(body.vmids) <= await state.pve_ha.ha_vmids():
+        raise ApiError(409, "ha_required")
+    for vmid in body.vmids:
+        current = state.db.rule_of_vm(vmid)
+        if current and current["id"] != rule_id:
+            raise ApiError(409, "already_in_rule")
+
+
+def _rule_auditor(request, actor, action, target):
+    state = request.app.state
+
+    def audit(result):
+        state.db.audit(
+            actor.user.username, action, result, tenant=actor.user.tenant, target=target, source_ip=client_ip(request),
+        )
+    return audit
+
+
+@routes.secured("POST", "/api/affinity-rules", "vm.affinity.write", status_code=201)
+async def create_rule(body: RuleRequest, request: Request):
+    actor = request.state.actor
+    state = request.app.state
+    ha = _ha_client(state)
+    rule_id = f"vp{secrets.token_hex(8)}"
+    audit = _rule_auditor(request, actor, "vm.affinity.create", f"rule:{rule_id}")
+    audit("requested")
+    result = "failed"
+    try:
+        _check_rule_shape(state, body)
+        async with state.ha_lock:
+            await _forget_stale_rules(state, actor.user.tenant_id)
+            await _check_rule_vms(request, body)
+            # 先に記録する。結果が不明なときは、次の確認で PVE になければ記録から外れる
+            state.db.save_rule(rule_id, actor.user.tenant_id, body.affinity, body.vmids)
+            try:
+                await ha.create_rule(rule_id, body.affinity, body.vmids)
+            except PveError as error:
+                if error.definitive:
+                    state.db.delete_rule(rule_id)
+                raise
+        result = "ok"
+    except ApiError as error:
+        result = error.detail
+        raise
+    finally:
+        audit(result)
+    return {"id": rule_id, "vmids": sorted(body.vmids), "affinity": body.affinity}
+
+
+def _own_rule_or_404(request, rule_id):
+    actor = request.state.actor
+    if request.app.state.db.rule(actor.user.tenant_id, rule_id) is None:
+        raise ApiError(404, "not_found")
+    return actor
+
+
+@routes.secured("PUT", "/api/affinity-rules/{rule_id}", "vm.affinity.write")
+async def update_rule(rule_id: RuleId, body: RuleRequest, request: Request):
+    actor = _own_rule_or_404(request, rule_id)
+    state = request.app.state
+    ha = _ha_client(state)
+    audit = _rule_auditor(request, actor, "vm.affinity.update", f"rule:{rule_id}")
+    audit("requested")
+    result = "failed"
+    try:
+        _check_rule_shape(state, body)
+        async with state.ha_lock:
+            await _forget_stale_rules(state, actor.user.tenant_id)
+            _own_rule_or_404(request, rule_id)
+            await _check_rule_vms(request, body, rule_id)
+            await ha.update_rule(rule_id, body.affinity, body.vmids)
+            state.db.save_rule(rule_id, actor.user.tenant_id, body.affinity, body.vmids)
+        result = "ok"
+    except ApiError as error:
+        result = error.detail
+        raise
+    finally:
+        audit(result)
+    return {"id": rule_id, "vmids": sorted(body.vmids), "affinity": body.affinity}
+
+
+@routes.secured("DELETE", "/api/affinity-rules/{rule_id}", "vm.affinity.write", status_code=204)
+async def delete_rule(rule_id: RuleId, request: Request):
+    actor = _own_rule_or_404(request, rule_id)
+    state = request.app.state
+    ha = _ha_client(state)
+    audit = _rule_auditor(request, actor, "vm.affinity.delete", f"rule:{rule_id}")
+    audit("requested")
+    result = "failed"
+    try:
+        async with state.ha_lock:
+            await ha.delete_rule(rule_id)
+            state.db.delete_rule(rule_id)
+        result = "ok"
+    finally:
+        audit(result)
+
+
+async def forget_vm_rules(state, vmid, tenant, actor_name):
+    """削除した VM をルールの記録から外す。VM の purge で PVE はすでに外している。
+    残りが 1 台のルールは無効のまま残るため、PVE からも消す。失敗しても VM の削除は止めない。"""
+    async with state.ha_lock:
+        rule = state.db.rule_of_vm(vmid)
+        if rule is None:
+            return
+        state.db.remove_vm_from_rule(vmid)
+        if len(rule["vmids"]) - 1 >= 2:
+            return
+        state.db.delete_rule(rule["id"])
+        try:
+            if state.pve_ha is None:
+                raise PveError("portal-ha トークンがありません")
+            await state.pve_ha.delete_rule(rule["id"])
+        except PveError:
+            logger.warning("無効になったルールを削除できませんでした: %s", rule["id"])
+            state.db.audit(actor_name, "vm.affinity.delete", "failed", tenant=tenant, target=f"rule:{rule['id']}")

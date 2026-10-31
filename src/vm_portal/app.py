@@ -378,6 +378,7 @@ async def _finish_delete(state, row, actor_name):
                 task = await state.pve.task_status(row["node"], row["task_upid"])
                 if task.get("status") == "stopped":
                     if task_succeeded(task):
+                        await protection.forget_vm_rules(state, vmid, row["tenant"], actor_name)
                         audit("ok" if state.db.release(vmid, reservation) else "abandoned")
                     else:
                         state.db.cancel_deleting(vmid, reservation)
@@ -387,6 +388,7 @@ async def _finish_delete(state, row, actor_name):
                 # 一度の欠落では判断しない
                 absent = absent + 1 if vmid not in await state.pve.all_vmids() else 0
                 if absent >= ABSENT_CHECKS:
+                    await protection.forget_vm_rules(state, vmid, row["tenant"], actor_name)
                     audit("ok" if state.db.release(vmid, reservation) else "abandoned")
                     return
         except PveError:
@@ -885,6 +887,7 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
     app.state.denial_limiter = auth.ActionLimiter(auth.RECORDED_DENIALS_PER_MINUTE)
     app.state.login_guard = auth.LoginGuard()
     app.state.password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
+    app.state.ha_lock = asyncio.Lock()
     app.include_router(routes.router)
     app.add_middleware(WebSocketGateway)
     app.add_middleware(BodyLimit)

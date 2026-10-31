@@ -36,9 +36,9 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-209 | vm.delete | src/vm_portal/app.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | test_step2 | 合格 |
 | REQ-301 | vm.snapshot.* | src/vm_portal/protection.py, db.py, pve.py | test_step3_snapshots | test_step3_contract | - | test_step3_snapshots | test_step3_snapshots | 実装中 |
 | REQ-302 | vm.backup.* | src/vm_portal/protection.py, db.py, pve.py, admin.py | test_step3_backups | test_step3_contract | - | test_step3_backups | test_step3_backups | 実装中 |
-| REQ-303 | vm.ha.* | - | - | - | - | - | - | 未着手 |
-| REQ-304 | vm.affinity.* | - | - | - | - | - | - | 未着手 |
-| REQ-305 | vm.ha.read, vm.affinity.read, never_exposed | - | - | n/a | - | n/a | - | 未着手 |
-| REQ-306 | admin_only | - | n/a | - | n/a | - | n/a | 未着手 |
+| REQ-303 | vm.ha.* | src/vm_portal/protection.py, pve.py | test_step3_ha | test_step3_contract | - | test_step3_ha | test_step3_ha | 実装中 |
+| REQ-304 | vm.affinity.* | src/vm_portal/protection.py, db.py, pve.py | test_step3_ha | test_step3_contract | - | test_step3_ha | test_step3_ha | 実装中 |
+| REQ-305 | vm.ha.read, vm.affinity.read, never_exposed | src/vm_portal/protection.py, pve.py | test_step3_ha | n/a | - | n/a | test_step3_ha | 実装中 |
+| REQ-306 | admin_only | docs/deploy.md | test_step3_ha | test_step3_contract | n/a | n/a | n/a | 合格 |
 | REQ-307 | vm.snapshot.*, vm.backup.* | src/vm_portal/db.py, profile.py | test_step3_snapshots, test_step3_backups | n/a | - | test_step3_snapshots, test_step3_backups | n/a | 実装中 |
 | REQ-308 | portal_internal: vm.delete.backups | src/vm_portal/app.py, protection.py | test_step3_backups | test_step3_contract | - | test_step3_backups | n/a | 実装中 |
