@@ -2,13 +2,13 @@
 
 Proxmox VE の API を中継し、利用者に見せる機能と情報を抽象化するセルフサービスポータルです。
 
-**状態: 設計中。** 動作するコードはまだありません。
+**状態: ステップ1を検証環境で評価中。** 本番環境での利用は想定していません。
 
 ## 段階
 
 | ステップ | 利用者ができること | 状態 |
 |---|---|---|
-| 1 | 構築済み VM の noVNC コンソールと電源操作 | 設計中 |
+| 1 | 構築済み VM の noVNC コンソールと電源操作 | 検証環境で評価中 |
 | 2 | 1 に加えて VM の作成 | 設計中 |
 | 3 | 2 に加えてスナップショット、バックアップ、HA、アフィニティ | 設計中 |
 
@@ -24,7 +24,8 @@ Proxmox VE 9.2 以降のみ。
 |---|---|
 | [docs/requirements.md](docs/requirements.md) | 要件と各ステップの境界 |
 | [docs/architecture.md](docs/architecture.md) | 構成、脅威モデル、検証環境 |
-| [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（案） |
+| [docs/deploy.md](docs/deploy.md) | デプロイ、利用者の登録、テストの実行 |
+| [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（ステップ1は承認済み、以降は案） |
 | [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
 | [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |
 | [docs/loop.md](docs/loop.md) | 開発ループの手順と実行制限 |

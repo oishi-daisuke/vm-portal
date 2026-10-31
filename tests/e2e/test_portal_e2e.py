@@ -1,5 +1,4 @@
 """デプロイ済みのポータルを実際のブラウザと実 PVE で確認する。"""
-import re
 import time
 
 import pytest
@@ -28,7 +27,8 @@ def wait_status(page, vmid, label):
     while time.time() < deadline:
         page.get_by_role("button", name="更新").click()
         page.wait_for_timeout(1000)
-        if label in row_of(page, vmid).inner_text():
+        # 「停止」は「強制停止」ボタンにも含まれるため、状態の列だけを見る
+        if row_of(page, vmid).locator("td").nth(2).inner_text() == label:
             return
     pytest.fail(f"{vmid} が {label} になりませんでした")
 
@@ -76,7 +76,7 @@ def test_full_flow_without_leaks(page, origin, tenants, internal_words):
     expect(page.locator("#message")).to_contain_text("強制停止を受け付けました")
     wait_status(page, own, "停止")
     expect(row_of(page, own).get_by_role("button", name="コンソール")).to_have_count(0)
-    row_of(page, own).get_by_role("button", name="起動").click()
+    row_of(page, own).get_by_role("button", name="起動", exact=True).click()
     wait_status(page, own, "稼働中")
 
     # コンソールを開き、画面が描画されることを確認する
@@ -109,8 +109,9 @@ def test_full_flow_without_leaks(page, origin, tenants, internal_words):
     for word in internal_words:
         for text in texts:
             assert word not in text, word
-    assert not any(re.search(r"Content Security Policy|Refused", error) for error in errors), errors
-    assert errors == [], errors
+    # ログイン前の /api/me の 401 だけは、ブラウザが記録する想定内のエラー
+    unexpected = [error for error in errors if "status of 401" not in error]
+    assert unexpected == [], unexpected
 
     # ログアウトすると一覧へ戻れない
     page.get_by_role("button", name="ログアウト").click()
@@ -127,6 +128,12 @@ def test_authorization_against_real_pve(api, tenants, origin):
     assert [vm["vmid"] for vm in alice.get("/api/vms").json()] == [own]
     assert [vm["vmid"] for vm in bob.get("/api/vms").json()] == [other]
     assert norole.get("/api/vms").status_code == 403
+
+    # 前のテストの状態によらず、リセットできるように起動しておく
+    alice.post(f"/api/vms/{own}/power", json={"action": "start"})
+    deadline = time.time() + 60
+    while alice.get(f"/api/vms/{own}").json()["status"] != "running" and time.time() < deadline:
+        time.sleep(1)
 
     for path, body, ok in (
         (f"/api/vms/{{}}", None, 200),
@@ -156,7 +163,7 @@ def test_portal_vm_holds_no_ssh_private_key(env):
 
 
 def test_service_runs_unprivileged(env):
-    output = ssh(env, env["PORTAL_SSH_TARGET"], "systemctl show vm-portal -p User -p NoNewPrivileges -p ActiveState; stat -c '%a %U %G' /etc/vm-portal/portal.env")
+    output = ssh(env, env["PORTAL_SSH_TARGET"], "systemctl show vm-portal -p User -p NoNewPrivileges -p ActiveState; sudo stat -c '%a %U %G' /etc/vm-portal/portal.env")
     assert "User=vm-portal" in output
     assert "NoNewPrivileges=yes" in output
     assert "ActiveState=active" in output

@@ -107,7 +107,7 @@ td.vm-id { font-variant-numeric: tabular-nums; }
 
 .status-running { color: var(--ok); font-weight: 600; }
 .status-stopped, .status-paused, .status-unknown { color: var(--muted); }
-.actions { display: flex; gap: 6px; }
+.actions { display: flex; gap: 6px; align-items: center; }
 
 .console-page { display: flex; flex-direction: column; height: 100dvh; }
 .console-page main { flex: 1; width: 100%; max-width: none; min-height: 0; padding: 0; background: #000; }
