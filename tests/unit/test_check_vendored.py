@@ -32,6 +32,10 @@ def tree(tmp_path):
         "path": f"{STATIC}/lib", "sha256": tree_hash(vendored),
     }]}
     (tmp_path / "sbom" / "vendored.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "dependencies.md").write_text(
+        "| lib | 1.0 | 画面 | 同梱 | MIT | 理由 | #1 |\n", encoding="utf-8",
+    )
     return tmp_path, manifest
 
 
@@ -66,6 +70,16 @@ def test_unrecorded_static_file_fails(tree, name):
     path = root / STATIC / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("// unknown", encoding="utf-8")
+    assert run_check(root).returncode == 1
+
+
+def test_version_or_component_not_in_list_fails(tree):
+    root, manifest = tree
+    manifest["components"][0]["version"] = "0.0.1"
+    write_manifest(root, manifest)
+    assert run_check(root).returncode == 1
+    manifest["components"][0].update(version="1.0", name="other")
+    write_manifest(root, manifest)
     assert run_check(root).returncode == 1
 
 

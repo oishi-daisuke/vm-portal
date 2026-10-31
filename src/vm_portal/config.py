@@ -49,7 +49,6 @@ class Settings:
     vm_storage: str = ""
     vm_cores: int = 2
     vm_task_seconds: float = 600
-    vm_task_grace_seconds: float = 120
     vm_poll_seconds: float = 2
 
     @classmethod

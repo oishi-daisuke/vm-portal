@@ -16,6 +16,8 @@ SECRET_NODE = "secret-node-1"
 SECRET_POOL = "secret-pool"
 SECRET_STORAGE = "secret-storage"
 SECRET_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000000:qmstart:9001:svc@pve!portal-vm:"
+CREATE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000001:qmcreate:9011:svc@pve!portal-vm:"
+DELETE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000002:qmdestroy:9011:svc@pve!portal-vm:"
 TOKEN_SECRET = "00000000-test-secret-0000"
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
@@ -87,6 +89,10 @@ class FakePve:
         self.create_fail = False
         self.create_silently_fails = False
         self.create_stays_locked = False
+        self.create_times_out = False
+        self.delete_times_out = False
+        self.delete_task_fails = False
+        self.task_unreachable = False
         self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
 
     def _resources(self):
@@ -117,8 +123,13 @@ class FakePve:
         if request.method == "POST" and parts[:1] == ["nodes"] and parts[2:] == ["qemu"]:
             return self._create(request)
         if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
-            self.vms.pop(int(parts[3]), None)
-            return httpx.Response(200, json={"data": SECRET_UPID})
+            if not self.delete_task_fails:
+                self.vms.pop(int(parts[3]), None)
+            if self.delete_times_out:
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(200, json={"data": DELETE_UPID})
+        if parts[:1] == ["nodes"] and parts[2] == "tasks":
+            return self._task(parts[3])
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["status"]:
             vmid = int(parts[3])
             if parts[5] == "current":
@@ -151,7 +162,21 @@ class FakePve:
         params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
         if not self.create_silently_fails:
             self.vms[int(params["vmid"])] = {"name": params["name"], "status": "stopped"}
-        return httpx.Response(200, json={"data": SECRET_UPID})
+        if self.create_times_out:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(200, json={"data": CREATE_UPID})
+
+    def _task(self, upid):
+        if self.task_unreachable:
+            return httpx.Response(595, json={"errors": "no route"})
+        running = {"status": "running"}
+        stopped = {"status": "stopped", "exitstatus": "OK"}
+        failed = {"status": "stopped", "exitstatus": f"unable to create on {SECRET_NODE}"}
+        if upid == DELETE_UPID:
+            return httpx.Response(200, json={"data": failed if self.delete_task_fails else stopped})
+        if self.create_silently_fails:
+            return httpx.Response(200, json={"data": failed})
+        return httpx.Response(200, json={"data": running if self.create_stays_locked else stopped})
 
     def client(self):
         client = PveClient(
@@ -183,7 +208,6 @@ def settings_for(tmp_path):
         vm_nodes=(SECRET_NODE,),
         vm_storage=SECRET_STORAGE,
         vm_poll_seconds=0.01,
-        vm_task_grace_seconds=0.1,
     )
 
 

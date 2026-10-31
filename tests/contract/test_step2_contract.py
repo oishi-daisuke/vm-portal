@@ -9,7 +9,7 @@ from tests.live import free_test_vmids, ssh
 from vm_portal.matrix import load_matrix
 from vm_portal.config import REPO_ROOT
 from vm_portal.profile import create_params
-from vm_portal.pve import vm_disk_gb, vm_identity
+from vm_portal.pve import PveError, task_succeeded, vm_disk_gb, vm_identity
 
 pytestmark = pytest.mark.contract
 
@@ -42,6 +42,37 @@ def run(make_call, pve_factory):
     return asyncio.run(inner())
 
 
+def wait_task(pve_factory, node, upid):
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        task = run(lambda pve: pve.task_status(node, upid), pve_factory)
+        if task.get("status") == "stopped":
+            assert task_succeeded(task), task
+            return
+        time.sleep(1)
+    pytest.fail("タスクが終わりません")
+
+
+def test_failed_task_is_reported_and_leaves_no_vm(env, pve_factory):
+    vmid = free_test_vmids(env)[0]
+    node = env["PORTAL_VM_NODES"].split(",")[0]
+    params = {"vmid": vmid, "name": "contract-fail", "memory": 256, "scsi0": "no-such-storage:1"}
+    try:
+        upid = run(lambda pve: pve.create_vm(node, params), pve_factory)
+    except PveError as error:
+        assert error.definitive  # PVE が依頼の時点で拒否した
+        return
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        task = run(lambda pve: pve.task_status(node, upid), pve_factory)
+        if task.get("status") == "stopped":
+            assert not task_succeeded(task)
+            assert vmid not in run(lambda pve: pve.all_vmids(), pve_factory)
+            return
+        time.sleep(1)
+    pytest.fail("タスクが終わりません")
+
+
 def test_token_reads_own_privileges(pve_factory):
     held = run(lambda pve: pve.token_privileges(), pve_factory)
     assert MATRIX.privileges_for_mode(1) <= held
@@ -58,29 +89,20 @@ def test_create_and_delete_with_portal_profile(env, pve_factory, iso_volid):
     params = create_params(
         Profile(vm_storage=env["PORTAL_VM_STORAGE"]), vmid, "contract-create", 256, [1, 2], iso_volid, "vmbr0", 100,
     )
-    run(lambda pve: pve.create_vm(node, params), pve_factory)
+    upid = run(lambda pve: pve.create_vm(node, params), pve_factory)
     try:
-        deadline = time.time() + 120
-        config = None
-        while time.time() < deadline:
-            try:
-                config = run(lambda pve: pve.vm_config(vmid, node=node), pve_factory)
-            except Exception:
-                config = None
-            if config and not config.get("lock") and config.get("name") == "contract-create":
-                break
-            time.sleep(1)
-        assert config and vm_identity(config)
+        # 自分が始めたタスクの結果を、追加の権限なしで読める
+        wait_task(pve_factory, node, upid)
+        config = run(lambda pve: pve.vm_config(vmid, node=node), pve_factory)
+        assert not config.get("lock") and config.get("name") == "contract-create"
+        assert vm_identity(config)
         assert vm_disk_gb(config) == 3
         assert config["memory"] in (256, "256")
         assert "tag=100" in config["net0"]
         assert "media=cdrom" in config["ide2"]
         assert run(lambda pve: pve.iso_exists(node, iso_volid), pve_factory) is True
     finally:
-        run(lambda pve: pve.delete_vm(vmid), pve_factory)
-    deadline = time.time() + 120
-    while time.time() < deadline and vmid in run(lambda pve: pve.all_vmids(), pve_factory):
-        time.sleep(1)
+        wait_task(pve_factory, node, run(lambda pve: pve.delete_vm(vmid, node), pve_factory))
     assert vmid not in run(lambda pve: pve.all_vmids(), pve_factory)
     # 設定で参照されたディスクも消える
     storage = env["PORTAL_VM_STORAGE"]

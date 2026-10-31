@@ -72,6 +72,14 @@ portal_internal:
     pve_privileges: []
     evidence: contract-test
     note: トークン自身の権限を読み、モードに必要な権限があるかを確認する。
+  task.status:
+    requirements: [REQ-201, REQ-209]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/nodes/{node}/tasks/{upid}/status"}
+    pve_privileges: []
+    evidence: contract-test
+    note: ポータルが始めた作成と削除のタスクの結果を読む。自分のタスクは追加の権限なしで読める（PVE 9.2.25 で確認）。UPID は利用者へ返さない。
 
 capabilities:
   vm.list:

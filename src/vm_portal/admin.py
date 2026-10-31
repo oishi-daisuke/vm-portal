@@ -11,13 +11,13 @@ from . import auth
 from .config import REPO_ROOT, Settings
 from .db import Database
 from .matrix import load_matrix
-from .pve import PveClient, PveError, VmNotFound, vm_disk_gb, vm_identity
+from .pve import PveClient, PveError, VmNotFound, vm_disk_gb, vm_identity, vm_memory_mb
 
 # 基盤用の VM に付けるタグ。テナントへ割り当てない
 INFRA_TAG = "vm-portal-infra"
-ISO_VOLID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso$")
-CATALOG_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
-BRIDGE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,14}$")
+ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
+CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+BRIDGE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
 
 
 def _read_password(from_stdin):
@@ -99,12 +99,12 @@ def _assign_values(vmid, pve):
         config = pve.config(vmid)
     except VmNotFound:
         raise SystemExit(f"VM がありません: {vmid}") from None
-    if INFRA_TAG in str(config.get("tags", "")).split(";"):
+    if INFRA_TAG in re.split(r"[;,\s]+", str(config.get("tags", "")).lower()):
         raise SystemExit(f"基盤用の VM は割り当てられません: {vmid}")
     identity = vm_identity(config)
     if identity is None:
         raise SystemExit(f"VM の固有値（smbios1 の uuid）がありません: {vmid}")
-    return identity, int(config.get("memory", 0)), vm_disk_gb(config)
+    return identity, vm_memory_mb(config), vm_disk_gb(config)
 
 
 def _check_roles(matrix, roles):
@@ -113,22 +113,37 @@ def _check_roles(matrix, roles):
         raise SystemExit(f"未定義のロールです: {sorted(unknown)}")
 
 
+def _is_raising(args, db):
+    tenants = db.tenants() if args.all else [t for t in db.tenants() if t["name"] == args.tenant]
+    return any(tenant["mode"] < args.mode for tenant in tenants)
+
+
 def _set_mode(args, db, matrix, pve):
     if args.mode not in matrix.approved_steps:
         raise SystemExit(f"モード {args.mode} は権限マトリクスで承認されていません")
-    # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
-    held = pve.privileges()
-    missing = matrix.privileges_for_mode(args.mode) - held
-    if missing:
-        raise SystemExit(
-            f"PVE トークンの権限が足りません: {sorted(missing)}。"
-            f"先に token-privileges {args.mode} の内容を PVE のロールへ設定してください"
-        )
+    if _is_raising(args, db):
+        # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
+        missing = matrix.privileges_for_mode(args.mode) - pve.privileges()
+        if missing:
+            raise SystemExit(
+                f"PVE トークンの権限が足りません: {sorted(missing)}。"
+                f"先に token-privileges {args.mode} の内容を PVE のロールへ設定してください"
+            )
     if args.all:
         db.set_all_tenant_modes(args.mode)
     else:
         _require_change(db.set_tenant_mode(args.tenant, args.mode), args.tenant)
-    # 引き下げは直ちに有効にする。PVE 側の権限は最も高いモードに合わせて管理者が絞る
+    _warn_excess_privileges(db, matrix, pve)
+    return "all" if args.all else args.tenant, None if args.all else args.tenant, f"mode={args.mode}"
+
+
+def _warn_excess_privileges(db, matrix, pve):
+    # 引き下げは緊急の遮断にも使うため、PVE が不通でも失敗させない
+    try:
+        held = pve.privileges()
+    except SystemExit as error:
+        print(f"注意: PVE トークンの権限を確認できませんでした: {error}")
+        return
     highest = max((tenant["mode"] for tenant in db.tenants()), default=1)
     excess = held - matrix.privileges_for_mode(highest)
     if excess:
@@ -136,7 +151,6 @@ def _set_mode(args, db, matrix, pve):
             f"注意: PVE トークンに、現在の最高モード {highest} では不要な権限があります: {sorted(excess)}。"
             f"token-privileges {highest} の内容に絞ってください"
         )
-    return "all" if args.all else args.tenant, None if args.all else args.tenant, f"mode={args.mode}"
 
 
 def _apply(args, db, matrix, pve):
@@ -162,6 +176,14 @@ def _apply(args, db, matrix, pve):
                 raise SystemExit("VM ID の範囲が正しくありません")
             if db.range_overlaps(args.name, args.vmid_min, args.vmid_max):
                 raise SystemExit("他のテナントの範囲と重なっています")
+            # 範囲内の既存の VM は、作成の応答から存在が分かってしまう
+            tenant_id = db.tenant_id(args.name)
+            owned = set(db.owned_vms(tenant_id)) if tenant_id else set()
+            foreign = sorted(
+                vmid for vmid in pve.vmids() - owned if args.vmid_min <= vmid <= args.vmid_max
+            )
+            if foreign:
+                raise SystemExit(f"範囲内にこのテナントのものではない VM があります: {foreign}")
             _require_change(db.set_tenant_range(args.name, args.vmid_min, args.vmid_max), args.name)
             return args.name, args.name, f"range={args.vmid_min}-{args.vmid_max}"
         case "tenant-quota":
@@ -199,7 +221,7 @@ def _apply(args, db, matrix, pve):
             _require_change(db.unassign_vm(args.vmid), args.vmid)
             return f"vm:{args.vmid}", None, "ok"
         case "iso-add":
-            if not ISO_VOLID.match(args.volid) or not CATALOG_ID.match(args.iso_id):
+            if not ISO_VOLID.fullmatch(args.volid) or not CATALOG_ID.fullmatch(args.iso_id):
                 raise SystemExit("ISO の ID か volid の形式が正しくありません")
             if not pve.iso_exists(args.volid):
                 raise SystemExit(f"ストレージに ISO がありません: {args.volid}")
@@ -209,7 +231,7 @@ def _apply(args, db, matrix, pve):
             _require_change(db.delete_iso(args.iso_id), args.iso_id)
             return f"iso:{args.iso_id}", None, "ok"
         case "network-add":
-            if not CATALOG_ID.match(args.network_id) or not BRIDGE.match(args.bridge):
+            if not CATALOG_ID.fullmatch(args.network_id) or not BRIDGE.fullmatch(args.bridge):
                 raise SystemExit("ネットワークの ID かブリッジの形式が正しくありません")
             if args.tag is not None and not 1 <= args.tag <= 4094:
                 raise SystemExit("VLAN タグは 1 から 4094 にしてください")
@@ -264,6 +286,9 @@ class PveAccess:
 
     def privileges(self):
         return self._call(lambda client, _settings: client.token_privileges())
+
+    def vmids(self):
+        return self._call(lambda client, _settings: client.all_vmids())
 
     def iso_exists(self, volid):
         return self._call(lambda client, settings: client.iso_exists(settings.vm_nodes[0], volid))

@@ -1,4 +1,5 @@
 """テナント、利用者、所有権、カタログ、セッション、監査ログの保存先（SQLite）。"""
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -35,7 +36,9 @@ CREATE TABLE IF NOT EXISTS vm_ownership (
   state TEXT NOT NULL DEFAULT 'ready',
   node TEXT,
   memory_mb INTEGER NOT NULL DEFAULT 0,
-  disk_gb INTEGER NOT NULL DEFAULT 0
+  disk_gb INTEGER NOT NULL DEFAULT 0,
+  reservation TEXT NOT NULL DEFAULT '',
+  task_upid TEXT
 );
 CREATE TABLE IF NOT EXISTS iso_catalog (
   id TEXT PRIMARY KEY,
@@ -74,20 +77,22 @@ CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
-# v0.1.0 の DB に追加する列。既存のテナントはモード 1 のまま、クォータ 0 で作成を許さない。
-MIGRATE_V1 = [
-    "ALTER TABLE tenants ADD COLUMN mode INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE tenants ADD COLUMN vmid_min INTEGER",
-    "ALTER TABLE tenants ADD COLUMN vmid_max INTEGER",
-    "ALTER TABLE tenants ADD COLUMN quota_vms INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE tenants ADD COLUMN quota_memory_mb INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE tenants ADD COLUMN quota_disk_gb INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE vm_ownership ADD COLUMN name TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE vm_ownership ADD COLUMN origin TEXT NOT NULL DEFAULT 'assigned'",
-    "ALTER TABLE vm_ownership ADD COLUMN state TEXT NOT NULL DEFAULT 'ready'",
-    "ALTER TABLE vm_ownership ADD COLUMN node TEXT",
-    "ALTER TABLE vm_ownership ADD COLUMN memory_mb INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE vm_ownership ADD COLUMN disk_gb INTEGER NOT NULL DEFAULT 0",
+# 古い DB に足りない列。既存のテナントはモード 1 のまま、クォータ 0 で作成を許さない。
+ADDED_COLUMNS = [
+    ("tenants", "mode", "INTEGER NOT NULL DEFAULT 1"),
+    ("tenants", "vmid_min", "INTEGER"),
+    ("tenants", "vmid_max", "INTEGER"),
+    ("tenants", "quota_vms", "INTEGER NOT NULL DEFAULT 0"),
+    ("tenants", "quota_memory_mb", "INTEGER NOT NULL DEFAULT 0"),
+    ("tenants", "quota_disk_gb", "INTEGER NOT NULL DEFAULT 0"),
+    ("vm_ownership", "name", "TEXT NOT NULL DEFAULT ''"),
+    ("vm_ownership", "origin", "TEXT NOT NULL DEFAULT 'assigned'"),
+    ("vm_ownership", "state", "TEXT NOT NULL DEFAULT 'ready'"),
+    ("vm_ownership", "node", "TEXT"),
+    ("vm_ownership", "memory_mb", "INTEGER NOT NULL DEFAULT 0"),
+    ("vm_ownership", "disk_gb", "INTEGER NOT NULL DEFAULT 0"),
+    ("vm_ownership", "reservation", "TEXT NOT NULL DEFAULT ''"),
+    ("vm_ownership", "task_upid", "TEXT"),
 ]
 
 READY = "ready"
@@ -114,11 +119,11 @@ class Database:
         self.path = path
         conn = self._connect()
         try:
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(tenants)")}
             with conn:
-                if columns and "mode" not in columns:
-                    for statement in MIGRATE_V1:
-                        conn.execute(statement)
+                for table, column, definition in ADDED_COLUMNS:
+                    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                    if existing and column not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
             conn.executescript(SCHEMA)
         finally:
             conn.close()
@@ -350,9 +355,10 @@ class Database:
                 ):
                     return "quota_exceeded"
                 conn.execute(
-                    "INSERT INTO vm_ownership (vmid, tenant_id, vm_uuid, name, origin, state, node, memory_mb, disk_gb) "
-                    "VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)",
-                    (vmid, tenant_id, name, CREATED, CREATING, node, memory_mb, disk_gb),
+                    "INSERT INTO vm_ownership "
+                    "(vmid, tenant_id, vm_uuid, name, origin, state, node, memory_mb, disk_gb, reservation) "
+                    "VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+                    (vmid, tenant_id, name, CREATED, CREATING, node, memory_mb, disk_gb, secrets.token_hex(8)),
                 )
                 return None
             finally:
@@ -360,19 +366,33 @@ class Database:
         finally:
             conn.close()
 
-    def finish_create(self, vmid, vm_uuid):
+    # 裏で動く処理は予約の識別子で行を確かめる。管理者が解除して作り直した行を巻き込まない
+    def set_task(self, vmid, reservation, upid):
         self._execute(
-            "UPDATE vm_ownership SET vm_uuid = ?, state = ? WHERE vmid = ? AND state = ?",
-            (vm_uuid, READY, vmid, CREATING),
+            "UPDATE vm_ownership SET task_upid = ? WHERE vmid = ? AND reservation = ?", (upid, vmid, reservation)
         )
 
-    def mark_deleting(self, vmid):
+    def finish_create(self, vmid, reservation, vm_uuid):
         return self._change(
-            "UPDATE vm_ownership SET state = ? WHERE vmid = ? AND state = ?", (DELETING, vmid, READY)
+            "UPDATE vm_ownership SET vm_uuid = ?, state = ?, task_upid = NULL "
+            "WHERE vmid = ? AND state = ? AND reservation = ?",
+            (vm_uuid, READY, vmid, CREATING, reservation),
         )
 
-    def cancel_deleting(self, vmid):
-        self._execute("UPDATE vm_ownership SET state = ? WHERE vmid = ? AND state = ?", (READY, vmid, DELETING))
+    def release(self, vmid, reservation):
+        return self._change("DELETE FROM vm_ownership WHERE vmid = ? AND reservation = ?", (vmid, reservation))
+
+    def mark_deleting(self, vmid, node):
+        return self._change(
+            "UPDATE vm_ownership SET state = ?, node = ?, task_upid = NULL WHERE vmid = ? AND state = ?",
+            (DELETING, node, vmid, READY),
+        )
+
+    def cancel_deleting(self, vmid, reservation):
+        self._execute(
+            "UPDATE vm_ownership SET state = ?, task_upid = NULL WHERE vmid = ? AND state = ? AND reservation = ?",
+            (READY, vmid, DELETING, reservation),
+        )
 
     def unfinished_vms(self):
         """作成中、削除中のまま残っている行を返す。再起動後に確認を再開するために使う。"""

@@ -89,6 +89,14 @@ python -m pytest tests/contract
 python -m pytest tests/e2e
 ```
 
+## 接続数の制限
+
+未認証のアイドル接続で全体を止められないよう、ポータル全体の接続数には上限を設けません。代わりに、サービスの起動時に nftables で送信元ごとの同時接続を 64 本に制限します（`deploy/vm-portal.nft`）。
+
+## 結果が不明な作成と削除
+
+PVE への依頼が途中で切れると、VM ができたか分かりません。誤って別の VM を取り込まないよう、作成の予約は「作成中」のまま残し、ログに警告を出します。VM の有無を確認し、`vm-unassign` で解除します。VM ができていて利用者に渡す場合は、続けて `vm-assign` します。
+
 ## 監査ログ
 
 ポータルの VM の `/var/lib/vm-portal/portal.sqlite3` にある `audit_log` テーブルです。更新と削除はトリガーで拒否します。

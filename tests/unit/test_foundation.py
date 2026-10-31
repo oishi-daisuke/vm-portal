@@ -12,7 +12,7 @@ from vm_portal.config import REPO_ROOT, ConfigError, Settings
 from vm_portal.db import Database
 from vm_portal.matrix import MatrixError, load_matrix
 from vm_portal.profile import choose_node
-from vm_portal.pve import VmNotFound, supports, vm_disk_gb, vm_identity
+from vm_portal.pve import VmNotFound, supports, vm_disk_gb, vm_identity, vm_memory_mb
 
 MATRIX = REPO_ROOT / "docs" / "permission-matrix.yaml"
 
@@ -198,8 +198,10 @@ STEP2_PRIVILEGES = load_matrix(MATRIX).privileges_for_mode(2)
 
 
 class FakeAccess:
-    def __init__(self, privileges=STEP2_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None):
+    def __init__(self, privileges=STEP2_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False):
         self.held = frozenset(privileges)
+        self.existing = set(existing)
+        self.unreachable = unreachable
         self.isos = isos
         self.custom_config = config
 
@@ -209,7 +211,12 @@ class FakeAccess:
         return {"smbios1": f"uuid={fake_uuid(vmid)}", "tags": "customer", "memory": 2048, "scsi0": "nfs:vm,size=32G"}
 
     def privileges(self):
+        if self.unreachable:
+            raise SystemExit("PVE に問い合わせできません")
         return self.held
+
+    def vmids(self):
+        return self.existing
 
     def iso_exists(self, volid):
         return volid in self.isos
@@ -280,6 +287,42 @@ def test_admin_cli_refuses_unapproved_mode(db, mode):
     with pytest.raises(SystemExit):
         admin.run(["tenant-mode", str(mode), "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())
     assert mode_of(db, "tenant-a") == 1
+
+
+@pytest.mark.parametrize("target", [["--tenant", "tenant-a"], ["--all"]])
+def test_lowering_mode_works_without_pve(db, capsys, target):
+    # トークンの失効や障害の後でも、ポータル側で遮断できる
+    db.set_tenant_mode("tenant-a", 2)
+    db.set_tenant_mode("tenant-b", 1)
+    admin.run(["tenant-mode", "1", *target], db, load_matrix(MATRIX), FakeAccess(unreachable=True))
+    assert mode_of(db, "tenant-a") == 1
+    assert "確認できませんでした" in capsys.readouterr().out
+
+
+def test_raising_mode_needs_pve(db):
+    with pytest.raises(SystemExit):
+        admin.run(["tenant-mode", "2", "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess(unreachable=True))
+    assert mode_of(db, "tenant-a") == 1
+
+
+def test_range_refuses_foreign_vms_but_allows_own(db):
+    matrix = load_matrix(MATRIX)
+    with pytest.raises(SystemExit, match="ものではない VM"):
+        admin.run(["tenant-range", "tenant-a", "9000", "9009"], db, matrix, FakeAccess(existing={9002}))
+    admin.run(["tenant-range", "tenant-a", "9000", "9009"], db, matrix, FakeAccess(existing={9001}))
+
+
+@pytest.mark.parametrize("tags", ["a,vm-portal-infra", "a vm-portal-infra", "VM-PORTAL-INFRA", "a;vm-portal-infra"])
+def test_infrastructure_tag_variants_are_refused(db, tags):
+    pve = FakeAccess(config=lambda _vmid: {"smbios1": "uuid=abc", "tags": tags})
+    with pytest.raises(SystemExit):
+        admin.run(["vm-assign", "9010", "--tenant", "tenant-a"], db, load_matrix(MATRIX), pve)
+
+
+@pytest.mark.parametrize("volid", ["nfs:iso/debian.iso\n"])
+def test_trailing_newline_is_refused(db, volid):
+    with pytest.raises(SystemExit):
+        admin.run(["iso-add", "debian", "--name", "x", "--volid", volid], db, load_matrix(MATRIX), FakeAccess(isos=(volid,)))
 
 
 def test_admin_cli_warns_about_excess_privileges_after_lowering(db, capsys):
@@ -354,6 +397,18 @@ def test_choose_node_prefers_least_allocated():
     vms = [{"node": "a", "maxmem": 8}, {"node": "b", "maxmem": 2}, {"node": "c", "maxmem": 4}, {"node": "x", "maxmem": 1}]
     assert choose_node(("a", "b", "c"), vms) == "b"
     assert choose_node(("a", "b"), []) == "a"
+
+
+def test_vm_disk_gb_handles_units():
+    assert vm_disk_gb({"scsi0": "nfs:a,size=512M"}) == 1
+    assert vm_disk_gb({"scsi0": "nfs:a,size=1024K"}) == 1
+    assert vm_disk_gb({"scsi0": "nfs:a,size=1536M", "scsi1": "nfs:b,size=1536M"}) == 3
+
+
+def test_vm_memory_mb_reads_both_forms():
+    assert vm_memory_mb({"memory": 2048}) == 2048
+    assert vm_memory_mb({"memory": "current=4096"}) == 4096
+    assert vm_memory_mb({}) == 0
 
 
 def test_vm_disk_gb_ignores_cdrom():

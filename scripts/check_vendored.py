@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from check_dependencies import license_ok
+from check_dependencies import license_ok, normalize, parse_list
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 STATIC = "src/vm_portal/static"
@@ -31,11 +31,14 @@ def check(root):
     errors = []
     if not components:
         errors.append("同梱ファイルの記録が空です")
+    listed = parse_list((root / "docs" / "dependencies.md").read_text(encoding="utf-8"))
     recorded = []
     for component in components:
         name = component["name"]
         path = root / component["path"]
         recorded.append(path)
+        if listed.get(normalize(name), (None,))[0] != component["version"]:
+            errors.append(f"docs/dependencies.md の一覧と一致しません: {name} {component['version']}")
         if not path.is_dir() or tree_hash(path) != component["sha256"]:
             errors.append(f"同梱ファイルが記録と異なります: {name}")
         if not license_ok({"expression": component["license"]}):

@@ -366,6 +366,8 @@ def test_interrupted_create_resumes_after_restart(tmp_path, fake_pve, db):
     db.set_tenant_range("tenant-b", 9020, 9029)
     db.set_tenant_quota("tenant-b", 5, 4096, 100)
     db.reserve_vm(db.tenant_id("tenant-b"), 9020, "resumed", SECRET_NODE, 1, 1)
+    reservation = db.owned_vm(db.tenant_id("tenant-b"), 9020)["reservation"]
+    db.set_task(9020, reservation, "UPID:resumed:")
     fake_pve.vms[9020] = {"name": "resumed", "status": "stopped"}
     app = create_app(settings_for(tmp_path), pve=fake_pve.client(), db=db)
     with TestClient(app, base_url=ORIGIN):

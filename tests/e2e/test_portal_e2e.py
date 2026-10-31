@@ -1,4 +1,5 @@
 """デプロイ済みのポータルを実際のブラウザと実 PVE で確認する。"""
+import socket
 import time
 
 import pytest
@@ -174,6 +175,24 @@ def test_reused_vmid_is_hidden_from_previous_tenant(api, env, tenants):
 def test_infrastructure_vm_cannot_be_assigned(env, tenants):
     with pytest.raises(RuntimeError):
         ssh(env, env["PORTAL_SSH_TARGET"], f"sudo vm-portal-admin vm-assign {env['PORTAL_VMID']} --tenant e2e-a")
+
+
+def test_idle_connections_do_not_stop_the_portal(env, origin):
+    # 同じ送信元からの多数のアイドル接続で、他の送信元の利用が止まらない
+    host, port = origin.removeprefix("https://").split(":")
+    sockets = []
+    try:
+        for _ in range(300):
+            try:
+                sockets.append(socket.create_connection((host, int(port)), timeout=0.2))
+            except OSError:
+                pass  # 送信元ごとの上限で破棄される
+        assert 0 < len(sockets) <= 64 + 1
+        code = ssh(env, env["PORTAL_SSH_TARGET"], "curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/api/me")
+        assert code == "401"
+    finally:
+        for connection in sockets:
+            connection.close()
 
 
 def test_portal_vm_holds_no_ssh_private_key(env):
