@@ -31,6 +31,7 @@ jobs:
           .venv/bin/cyclonedx-py environment --of JSON --sv 1.6 -o sbom-out/runtime.cdx.json .venv-runtime/bin/python
           .venv/bin/cyclonedx-py environment --of JSON --sv 1.6 -o sbom-out/dev.cdx.json .venv/bin/python
       - run: python3 scripts/check_dependencies.py --runtime sbom-out/runtime.cdx.json --dev sbom-out/dev.cdx.json
+      - run: python3 scripts/check_vendored.py --merge sbom-out/runtime.cdx.json
       - run: .venv/bin/pip-audit -r requirements.lock --require-hashes --disable-pip
       - run: .venv/bin/pip-audit -r requirements-dev.lock --require-hashes --disable-pip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -1,0 +1,2 @@
+# 同梱ファイルは改行を含めて上流のまま保つ
+src/vm_portal/static/novnc/** -text

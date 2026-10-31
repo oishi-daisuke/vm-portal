@@ -1,0 +1,24 @@
+{
+  "components": [
+    {
+      "name": "noVNC",
+      "version": "1.7.0",
+      "license": "MPL-2.0",
+      "upstream": "https://github.com/novnc/noVNC",
+      "commit": "9e7def8703ac3234c4bae0cd08663f5dd526ee22",
+      "path": "src/vm_portal/static/novnc",
+      "sha256": "86c8720d89a05d4c24366e69c913a41631f6fe293301a054fe0e822536536f7e",
+      "note": "core、vendor、ライセンス文書だけを改変せずに同梱する"
+    },
+    {
+      "name": "pako",
+      "version": "noVNC 1.7.0 に同梱",
+      "license": "MIT",
+      "upstream": "https://github.com/nodeca/pako",
+      "commit": "9e7def8703ac3234c4bae0cd08663f5dd526ee22",
+      "path": "src/vm_portal/static/novnc/vendor/pako",
+      "sha256": "bd1479d6f906cdb100c3b1f7ab0e35d45d6afbd1b40f7be59c3b411953403573",
+      "note": "noVNC の vendor/pako"
+    }
+  ]
+}

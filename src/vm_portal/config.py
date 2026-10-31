@@ -37,6 +37,7 @@ class Settings:
     session_hours: int = 8
     console_token_seconds: int = 30
     console_max_seconds: int = 4 * 3600
+    console_recheck_seconds: float = 30
 
     @classmethod
     def from_env(cls, env=None):

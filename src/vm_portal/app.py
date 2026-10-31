@@ -1,25 +1,39 @@
 """HTTP API。経路は secured() でのみ登録し、既定で拒否する。"""
+import asyncio
+import contextlib
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi import Path as FastApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException
+from websockets.exceptions import ConnectionClosed
 
 from . import auth
 from .config import Settings
+from .console import (
+    HANDSHAKE_SECONDS,
+    ByteStream,
+    ConsoleGrants,
+    MessagePipe,
+    RfbError,
+    authenticate_upstream,
+    greet_browser,
+    relay,
+)
 from .db import Database, User
 from .matrix import load_matrix
 from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports
 
 COOKIE = "__Host-vm_portal_session"
+CONSOLE_PATH = "/ws/console/"
 PUBLIC = "public"  # 認証なしで呼べる経路
 SESSION = "session"  # ログインだけを要求する経路
 STATIC_DIR = Path(__file__).parent / "static"
@@ -215,6 +229,107 @@ async def vm_power(vmid: VmId, body: PowerRequest, request: Request):
     return {"accepted": True}
 
 
+@routes.secured("POST", "/api/vms/{vmid}/console", "vm.console", status_code=201)
+async def vm_console(vmid: VmId, request: Request):
+    actor = _own_vm_or_404(request, vmid)
+    state = request.app.state
+    try:
+        status = await state.pve.vm_status(vmid)
+    except VmNotFound:
+        raise ApiError(404, "not_found") from None
+    if status.get("status") != "running":
+        raise ApiError(409, "not_running")
+    token = state.console_grants.issue(actor.session_hash, vmid)
+    state.db.audit(
+        actor.user.username, "vm.console.grant", "ok", tenant=actor.user.tenant,
+        target=f"vm:{vmid}", source_ip=client_ip(request),
+    )
+    return {"path": f"{CONSOLE_PATH}{token}"}
+
+
+def _console_allowed(state, actor, vmid):
+    return (
+        actor is not None
+        and "vm.console" in actor.capabilities
+        and state.db.owns_vm(actor.user.tenant_id, vmid)
+    )
+
+
+async def _serve_console(websocket):
+    state = websocket.app.state
+    path = websocket.url.path
+    grant = state.console_grants.redeem(path.removeprefix(CONSOLE_PATH)) if path.startswith(CONSOLE_PATH) else None
+    actor = session_actor(state, websocket.cookies)
+    ip = websocket.client.host if websocket.client else None
+    if (
+        grant is None
+        or websocket.headers.get("origin") != state.settings.origin
+        or actor is None
+        or actor.session_hash != grant.session_hash
+        or not _console_allowed(state, actor, grant.vmid)
+    ):
+        state.db.audit(
+            actor.user.username if actor else "anonymous", "vm.console.connect", "denied",
+            tenant=actor.user.tenant if actor else None,
+            target=f"vm:{grant.vmid}" if grant else None, source_ip=ip,
+        )
+        await websocket.close(code=1008)
+        return
+
+    def audit(result):
+        state.db.audit(
+            actor.user.username, "vm.console.connect", result, tenant=actor.user.tenant,
+            target=f"vm:{grant.vmid}", source_ip=ip,
+        )
+
+    upstream = None
+    try:
+        ticket, upstream = await state.pve.open_console(grant.vmid)
+        upstream_stream = ByteStream(upstream.recv, upstream.send)
+        await asyncio.wait_for(authenticate_upstream(upstream_stream, ticket), HANDSHAKE_SECONDS)
+    except (PveError, VmNotFound, RfbError, TimeoutError, ConnectionClosed):
+        audit("failed")
+        await websocket.close(code=1011)
+        if upstream is not None:
+            await upstream.close()
+        return
+
+    try:
+        subprotocols = websocket.scope.get("subprotocols", [])
+        await websocket.accept(subprotocol="binary" if "binary" in subprotocols else None)
+        browser_stream = ByteStream(websocket.receive_bytes, websocket.send_bytes)
+        await asyncio.wait_for(greet_browser(browser_stream), HANDSHAKE_SECONDS)
+        audit("ok")
+
+        def still_allowed():
+            return _console_allowed(state, session_actor(state, websocket.cookies), grant.vmid)
+
+        await relay(
+            MessagePipe(browser_stream, websocket.receive_bytes, websocket.send_bytes),
+            MessagePipe(upstream_stream, upstream.recv, upstream.send),
+            state.settings.console_max_seconds, still_allowed, state.settings.console_recheck_seconds,
+        )
+    except (RfbError, TimeoutError, WebSocketDisconnect, KeyError):
+        pass  # ブラウザ側の切断や不正な通信。上流を閉じて終える
+    finally:
+        await upstream.close()
+        with contextlib.suppress(RuntimeError):
+            await websocket.close()
+
+
+class WebSocketGateway:
+    """WebSocket の入口。コンソール以外はすべて拒否する。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "websocket":
+            await _serve_console(WebSocket(scope, receive, send))
+        else:
+            await self.app(scope, receive, send)
+
+
 def _security_headers(response, settings):
     websocket_origin = settings.origin.replace("https://", "wss://", 1)
     response.headers["Content-Security-Policy"] = (
@@ -246,7 +361,9 @@ def create_app(settings=None, pve=None, db=None):
     app.state.matrix = matrix
     app.state.pve = client
     app.state.db = db or Database(settings.db_path)
+    app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
     app.include_router(routes.router)
+    app.add_middleware(WebSocketGateway)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):

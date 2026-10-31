@@ -18,7 +18,7 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 実装中 |
 | REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | - | test_authorization | test_leaks | 実装中 |
 | REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | - | test_authorization | test_leaks | 実装中 |
-| REQ-103 | vm.console | - | - | - | - | - | - | 未着手 |
+| REQ-103 | vm.console | src/vm_portal/console.py, app.py, static/console.js | test_console | test_console_contract | - | test_console_security | test_console_security | 実装中 |
 | REQ-104 | vm.list, vm.status, vm.console | src/vm_portal/app.py | test_leaks | n/a | - | n/a | test_leaks | 実装中 |
 | REQ-201 | vm.create | - | - | - | - | - | - | 未着手 |
 | REQ-202 | vm.create | - | - | - | - | n/a | n/a | 未着手 |

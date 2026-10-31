@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>コンソール</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="console-page">
+  <header class="top">
+    <h1 id="title">コンソール</h1>
+    <div class="actions">
+      <span id="console-status" role="status">接続中…</span>
+      <button id="cad" type="button" disabled>Ctrl+Alt+Del</button>
+      <button id="reconnect" type="button" hidden>再接続</button>
+    </div>
+  </header>
+  <main>
+    <div id="screen"></div>
+  </main>
+  <script type="module" src="/console.js"></script>
+</body>
+</html>
