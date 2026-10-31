@@ -32,7 +32,7 @@ from .console import (
     greet_browser,
     relay,
 )
-from .db import ASSIGNED, CREATING, DELETING, READY, Database, User
+from .db import ASSIGNED, CREATED, CREATING, DELETING, READY, Database, User
 from .matrix import load_matrix
 from .profile import MAX_DISK_GB, MAX_DISKS, MAX_MEMORY_MB, MIN_MEMORY_MB, VM_NAME, choose_node, create_params
 from .pve import (
@@ -274,8 +274,14 @@ async def list_vms(request: Request):
     owned = {
         vmid: row for vmid, row in state.db.owned_vms(actor.user.tenant_id).items() if _visible(row, actor)
     }
+    # ステップ3を使える利用者にだけ、操作の対象かどうかを返す
+    protection = {"vm.snapshot.read", "vm.backup.read", "vm.ha.read"} & actor.capabilities
+
+    def extra(vmid):
+        return {"protectable": owned[vmid]["origin"] == CREATED} if protection else {}
+
     result = [
-        {"vmid": vmid, "name": row["name"], "status": row["state"]}
+        {"vmid": vmid, "name": row["name"], "status": row["state"], **extra(vmid)}
         for vmid, row in owned.items() if row["state"] != READY
     ]
     vms = [
@@ -293,7 +299,7 @@ async def list_vms(request: Request):
     statuses = await asyncio.gather(*(_current_status(state, vm) for vm, _config in verified))
     for (vm, config), status in zip(verified, statuses):
         # /cluster/resources の name は VM ID の再利用直後に前の VM の名前になるため使わない
-        result.append({"vmid": vm["vmid"], "name": str(config.get("name", "")), "status": status})
+        result.append({"vmid": vm["vmid"], "name": str(config.get("name", "")), "status": status, **extra(vm["vmid"])})
     return sorted(result, key=lambda vm: vm["vmid"])
 
 
@@ -395,6 +401,7 @@ async def _finish_delete(state, row, actor_name):
 
 
 def _resume_unfinished(state):
+    protection.resume_operations(state)
     for row in state.db.unfinished_vms():
         if row["state"] == DELETING:
             _track(state, _finish_delete(state, row, "portal"))
@@ -488,6 +495,9 @@ async def delete_vm(vmid: VmId, request: Request):
             result = "must_be_stopped"
             raise ApiError(409, "must_be_stopped")
         node = await state.pve.node_of(vmid)
+        if state.db.operation(vmid):
+            result = "busy"
+            raise ApiError(409, "busy")
         if not state.db.mark_deleting(vmid, node):
             result = "not_found"
             raise ApiError(404, "not_found")
@@ -905,3 +915,7 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
     if STATIC_DIR.is_dir():
         app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
     return app
+
+
+# 共通処理を定義したあとで読み込む。経路は routes に登録される
+from . import protection  # noqa: E402

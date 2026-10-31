@@ -50,6 +50,7 @@ class Settings:
     vm_cores: int = 2
     vm_task_seconds: float = 600
     vm_poll_seconds: float = 2
+    vm_operation_seconds: float = 6 * 3600
     pve_ha_token_id: str = ""
     pve_ha_token_secret: str = field(default="", repr=False)
 

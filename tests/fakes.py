@@ -18,7 +18,14 @@ SECRET_STORAGE = "secret-storage"
 SECRET_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000000:qmstart:9001:svc@pve!portal-vm:"
 CREATE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000001:qmcreate:9011:svc@pve!portal-vm:"
 DELETE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000002:qmdestroy:9011:svc@pve!portal-vm:"
+OPERATION_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000003:qmsnapshot:9001:svc@pve!portal-vm:"
 TOKEN_SECRET = "00000000-test-secret-0000"
+# ステップ3の VM ごとの経路。tests/security/test_authorization.py の網羅の確認に使う
+STEP3_VM_PATHS = {
+    "/api/vms/{vmid}/snapshots",
+    "/api/vms/{vmid}/snapshots/{snapshot_id}",
+    "/api/vms/{vmid}/snapshots/{snapshot_id}/rollback",
+}
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
 CHALLENGE = bytes(range(16))
@@ -105,6 +112,11 @@ class FakePve:
         self.delete_task_fails = False
         self.task_unreachable = False
         self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
+        self.snapshots = {}
+        self.operation_fails = False
+        self.operation_task_fails = False
+        self.operation_stays_running = False
+        self.operation_times_out = False
 
     def _resources(self):
         def entry(vmid, vm, kind="qemu", template=0):
@@ -131,6 +143,8 @@ class FakePve:
         if path == "/access/permissions":
             return httpx.Response(200, json={"data": {"/": {name: 1 for name in self.token_privilege_names}}})
         parts = path.strip("/").split("/")
+        if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["snapshot"]:
+            return self._snapshot(request, int(parts[3]), parts[5:])
         if request.method == "POST" and parts[:1] == ["nodes"] and parts[2:] == ["qemu"]:
             return self._create(request)
         if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
@@ -168,6 +182,30 @@ class FakePve:
             }})
         return httpx.Response(404, json={"data": None})
 
+    def _operation(self, apply):
+        """タスクを始める操作の共通処理。"""
+        if self.operation_fails:
+            return httpx.Response(500, json={"errors": f"locked on {SECRET_NODE}"})
+        if self.operation_times_out:
+            raise httpx.ReadTimeout("timeout")
+        if not self.operation_task_fails:
+            apply()
+        return httpx.Response(200, json={"data": OPERATION_UPID})
+
+    def _snapshot(self, request, vmid, rest):
+        names = self.snapshots.setdefault(vmid, [])
+        if request.method == "GET":
+            items = [
+                {"name": name, "snaptime": 1, "description": f"secret on {SECRET_NODE}", "vmstate": 0} for name in names
+            ]
+            return httpx.Response(200, json={"data": [*items, {"name": "current", "digest": "secret-digest", "running": 0}]})
+        if request.method == "POST" and not rest:
+            params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+            return self._operation(lambda: names.append(params["snapname"]))
+        if request.method == "DELETE":
+            return self._operation(lambda: names.remove(rest[0]))
+        return self._operation(lambda: None)
+
     def _create(self, request):
         if self.create_fail:
             return httpx.Response(500, json={"errors": f"storage full on {SECRET_NODE}"})
@@ -181,6 +219,8 @@ class FakePve:
     def _task(self, upid):
         if self.task_unreachable:
             return httpx.Response(595, json={"errors": "no route"})
+        if upid == OPERATION_UPID:
+            return httpx.Response(200, json={"data": self._operation_task()})
         running = {"status": "running"}
         stopped = {"status": "stopped", "exitstatus": "OK"}
         failed = {"status": "stopped", "exitstatus": f"unable to create on {SECRET_NODE}"}
@@ -189,6 +229,13 @@ class FakePve:
         if self.create_silently_fails:
             return httpx.Response(200, json={"data": failed})
         return httpx.Response(200, json={"data": running if self.create_stays_locked else stopped})
+
+    def _operation_task(self):
+        if self.operation_stays_running:
+            return {"status": "running"}
+        if self.operation_task_fails:
+            return {"status": "stopped", "exitstatus": f"failed on {SECRET_NODE}"}
+        return {"status": "stopped", "exitstatus": "OK"}
 
     def client(self):
         client = PveClient(

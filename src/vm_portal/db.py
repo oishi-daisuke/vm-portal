@@ -44,6 +44,25 @@ CREATE TABLE IF NOT EXISTS user_desktops (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   vmid INTEGER NOT NULL UNIQUE REFERENCES vm_ownership(vmid)
 );
+CREATE TABLE IF NOT EXISTS vm_operations (
+  vmid INTEGER PRIMARY KEY REFERENCES vm_ownership(vmid) ON DELETE CASCADE,
+  op_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target_id TEXT,
+  node TEXT NOT NULL,
+  task_upid TEXT,
+  actor TEXT NOT NULL,
+  started_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vm_snapshots (
+  id TEXT PRIMARY KEY,
+  vmid INTEGER NOT NULL REFERENCES vm_ownership(vmid) ON DELETE CASCADE,
+  vm_uuid TEXT NOT NULL,
+  snapname TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  created_at REAL NOT NULL,
+  state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS iso_catalog (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -109,6 +128,10 @@ CREATING = "creating"
 DELETING = "deleting"
 ASSIGNED = "assigned"
 CREATED = "created"
+# VM ごとの処理。vm_operations の主キーが VM ID なので、同じ VM で同時に 1 件だけ動く
+SNAPSHOT_CREATE = "snapshot.create"
+SNAPSHOT_DELETE = "snapshot.delete"
+SNAPSHOT_ROLLBACK = "snapshot.rollback"
 
 
 @dataclass(frozen=True)
@@ -391,8 +414,9 @@ class Database:
 
     def mark_deleting(self, vmid, node):
         return self._change(
-            "UPDATE vm_ownership SET state = ?, node = ?, task_upid = NULL WHERE vmid = ? AND state = ?",
-            (DELETING, node, vmid, READY),
+            "UPDATE vm_ownership SET state = ?, node = ?, task_upid = NULL WHERE vmid = ? AND state = ? "
+            "AND NOT EXISTS (SELECT 1 FROM vm_operations WHERE vmid = ?)",
+            (DELETING, node, vmid, READY, vmid),
         )
 
     def cancel_deleting(self, vmid, reservation):
@@ -409,6 +433,148 @@ class Database:
             (READY,),
         )
         return [dict(row) for row in rows]
+
+    # VM ごとの処理
+    def _begin(self, work):
+        """1 つの取引で確認して記録する。work は問題の理由か None を返す。"""
+        conn = self._connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            problem = "failed"
+            try:
+                problem = work(conn)
+                return problem
+            finally:
+                conn.execute("COMMIT" if problem is None else "ROLLBACK")
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _claim(conn, vmid, op):
+        """VM が使える状態で、他の処理が動いていなければ記録する。"""
+        ready = conn.execute("SELECT 1 FROM vm_ownership WHERE vmid = ? AND state = ?", (vmid, READY)).fetchone()
+        if not ready:
+            return "not_found"
+        if conn.execute("SELECT 1 FROM vm_operations WHERE vmid = ?", (vmid,)).fetchone():
+            return "busy"
+        conn.execute(
+            "INSERT INTO vm_operations (vmid, op_id, kind, target_id, node, actor, started_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (vmid, op["op_id"], op["kind"], op["target_id"], op["node"], op["actor"], op["started_at"]),
+        )
+        return None
+
+    @staticmethod
+    def _new_operation(vmid, kind, target_id, node, actor):
+        return {
+            "vmid": vmid, "op_id": secrets.token_hex(8), "kind": kind, "target_id": target_id,
+            "node": node, "actor": actor, "started_at": time.time(), "task_upid": None,
+        }
+
+    def begin_snapshot(self, vmid, vm_uuid, display_name, node, actor, limit):
+        """(問題の理由, 処理, スナップショットの行) を返す。"""
+        snapshot_id = secrets.token_hex(8)
+        op = self._new_operation(vmid, SNAPSHOT_CREATE, snapshot_id, node, actor)
+        snapname = f"vp{snapshot_id}"
+
+        def work(conn):
+            problem = self._claim(conn, vmid, op)
+            if problem:
+                return problem
+            used = conn.execute("SELECT count(*) AS n FROM vm_snapshots WHERE vmid = ?", (vmid,)).fetchone()["n"]
+            if used >= limit:
+                return "snapshot_limit"
+            conn.execute(
+                "INSERT INTO vm_snapshots (id, vmid, vm_uuid, snapname, display_name, created_at, state) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (snapshot_id, vmid, vm_uuid, snapname, display_name, op["started_at"], CREATING),
+            )
+            return None
+
+        return self._begin(work), op, snapname
+
+    def begin_snapshot_change(self, vmid, vm_uuid, snapshot_id, kind, node, actor):
+        """既存のスナップショットの削除、ロールバックを記録する。(問題の理由, 処理) を返す。"""
+        op = self._new_operation(vmid, kind, snapshot_id, node, actor)
+
+        def work(conn):
+            problem = self._claim(conn, vmid, op)
+            if problem:
+                return problem
+            changed = conn.execute(
+                "UPDATE vm_snapshots SET state = ? WHERE id = ? AND vmid = ? AND vm_uuid = ? AND state = ?",
+                (DELETING if kind == SNAPSHOT_DELETE else READY, snapshot_id, vmid, vm_uuid, READY),
+            ).rowcount
+            return None if changed else "not_found"
+
+        return self._begin(work), op
+
+    def set_operation_task(self, op, upid):
+        self._execute(
+            "UPDATE vm_operations SET task_upid = ? WHERE vmid = ? AND op_id = ?", (upid, op["vmid"], op["op_id"])
+        )
+
+    def finish_operation(self, op, succeeded):
+        """結果を反映する。管理者が先に片付けていれば False を返す。"""
+        conn = self._connect()
+        try:
+            with conn:
+                removed = conn.execute(
+                    "DELETE FROM vm_operations WHERE vmid = ? AND op_id = ?", (op["vmid"], op["op_id"])
+                ).rowcount
+                if removed:
+                    self._apply_result(conn, op["kind"], op["target_id"], succeeded)
+                return bool(removed)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _apply_result(conn, kind, target_id, succeeded):
+        match kind:
+            case "snapshot.create":
+                if succeeded:
+                    conn.execute("UPDATE vm_snapshots SET state = ? WHERE id = ?", (READY, target_id))
+                else:
+                    conn.execute("DELETE FROM vm_snapshots WHERE id = ?", (target_id,))
+            case "snapshot.delete":
+                if succeeded:
+                    conn.execute("DELETE FROM vm_snapshots WHERE id = ?", (target_id,))
+                else:
+                    conn.execute("UPDATE vm_snapshots SET state = ? WHERE id = ?", (READY, target_id))
+
+    def operation(self, vmid):
+        rows = self._execute("SELECT * FROM vm_operations WHERE vmid = ?", (vmid,))
+        return dict(rows[0]) if rows else None
+
+    def unfinished_operations(self):
+        rows = self._execute(
+            "SELECT p.*, t.name AS tenant FROM vm_operations p "
+            "JOIN vm_ownership o ON o.vmid = p.vmid JOIN tenants t ON t.id = o.tenant_id"
+        )
+        return [dict(row) for row in rows]
+
+    def clear_operation(self, vmid):
+        """結果が分からない処理を、管理者の確認のあとで片付ける。依頼は失敗として扱う。"""
+        op = self.operation(vmid)
+        return self.finish_operation(op, succeeded=False) if op else False
+
+    # スナップショット
+    def snapshots(self, vmid, vm_uuid):
+        rows = self._execute(
+            "SELECT * FROM vm_snapshots WHERE vmid = ? AND vm_uuid = ? ORDER BY created_at, id", (vmid, vm_uuid)
+        )
+        return [dict(row) for row in rows]
+
+    def snapshot(self, vmid, vm_uuid, snapshot_id):
+        rows = self._execute(
+            "SELECT * FROM vm_snapshots WHERE id = ? AND vmid = ? AND vm_uuid = ?", (snapshot_id, vmid, vm_uuid)
+        )
+        return dict(rows[0]) if rows else None
+
+    def forget_snapshots(self, snapshot_ids):
+        for snapshot_id in snapshot_ids:
+            self._execute("DELETE FROM vm_snapshots WHERE id = ? AND state = ?", (snapshot_id, READY))
 
     # デスクトップ
     def bind_desktop(self, user_id, vmid):
