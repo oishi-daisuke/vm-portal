@@ -279,12 +279,17 @@ def test_volume_older_than_task_is_not_claimed(login, step3, fake_pve):
     assert items(carol) == []
 
 
-def test_backup_removed_outside_portal_is_forgotten(login, step3, fake_pve):
+def test_backup_not_listed_by_pve_keeps_record_and_usage(login, step3, fake_pve):
+    # 別のノードから見えないだけかもしれない。記録を消すと上限が戻り、実体だけが残る
     carol = login("carol")
-    run(carol, step3)
-    fake_pve.backups.clear()
-    assert items(carol) == []
-    assert step3.backups(OWN, step3.tenant_id("tenant-a"), fake_uuid(OWN)) == []
+    for _ in range(MAX_BACKUPS):
+        run(carol, step3)
+    fake_pve.backups_hidden = True
+    body = carol.get(f"/api/vms/{OWN}/backups").json()
+    assert [row["state"] for row in body["items"]] == ["missing"] * MAX_BACKUPS
+    assert body["capacity"]["used_bytes"] > 0
+    response = carol.post(f"/api/vms/{OWN}/backups")
+    assert (response.status_code, response.json()) == (403, {"error": "backup_limit"})
 
 
 def test_failed_delete_restores_backup(login, step3, fake_pve):

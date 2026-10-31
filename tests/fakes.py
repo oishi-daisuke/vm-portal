@@ -128,6 +128,10 @@ class FakePve:
         self.snapshots = {}
         # リストアの間の PVE の設定。固有値が消え、ロックだけが残る
         self.config_blanked = set()
+        self.config_extra = {}
+        self.restore_blanks_config = False
+        self.backups_hidden = False
+        self.vm_delete_refused = False
         self.backups = []
         self.backup_extra_volume = False
         self.volume_delete_fails = False
@@ -176,6 +180,8 @@ class FakePve:
         if request.method == "POST" and parts[:1] == ["nodes"] and parts[2:] == ["qemu"]:
             return self._create(request)
         if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
+            if self.vm_delete_refused:
+                return httpx.Response(500, json={"errors": f"locked on {SECRET_NODE}"})
             if not self.delete_task_fails:
                 self.vms.pop(int(parts[3]), None)
                 self._purge_ha(int(parts[3]))
@@ -206,6 +212,7 @@ class FakePve:
                 "meta": f"creation-qemu=11.1.3,ctime={self.created_at}", "scsi0": f"{SECRET_STORAGE}:vm-disk",
                 "net0": "virtio,bridge=vmbr-secret", "tags": self.vms[vmid].get("tags", "internal-tag"),
                 "smbios1": f"uuid={self.uuids.get(vmid, fake_uuid(vmid))}",
+                **self.config_extra,
             }})
         if parts[:1] == ["nodes"] and parts[-1] == "vncproxy":
             return httpx.Response(200, json={"data": {
@@ -237,10 +244,11 @@ class FakePve:
             raise httpx.ReadTimeout("timeout")
         parts = path.strip("/").split("/")
         if parts[2] == "resources":
-            return self._ha_resource(request.method, parts[3:], params)
+            return self._ha_resource(request, parts[3:], params)
         return self._ha_rule(request, parts[3:], params)
 
-    def _ha_resource(self, method, rest, params):
+    def _ha_resource(self, request, rest, params):
+        method = request.method
         if method == "GET":
             items = [
                 {"sid": sid, "state": state, "node": SECRET_NODE, "group": "secret-group", "digest": "secret-digest"}
@@ -251,7 +259,9 @@ class FakePve:
             self.ha_resources[params["sid"]] = params["state"]
         else:
             self.ha_resources.pop(rest[0], None)
-            self._purge_ha(int(rest[0].split(":")[1]))
+            # PVE の既定では、全てのルールから VM を外す
+            if request.url.params.get("purge", "1") != "0":
+                self._purge_ha(int(rest[0].split(":")[1]))
         return httpx.Response(200, json={"data": None})
 
     def _ha_rule(self, request, rest, params):
@@ -320,10 +330,10 @@ class FakePve:
     def _content(self, request, volume):
         if request.method == "GET":
             vmid = request.url.params.get("vmid")
-            items = [b for b in self.backups if vmid is None or str(b["vmid"]) == vmid]
+            items = [] if self.backups_hidden else [b for b in self.backups if vmid is None or str(b["vmid"]) == vmid]
             return httpx.Response(200, json={"data": items})
         if request.method == "DELETE":
-            if self.volume_delete_fails:
+            if self.volume_delete_fails or not any(b["volid"] == volume for b in self.backups):
                 return httpx.Response(500, json={"errors": f"cannot remove on {SECRET_NODE}"})
             return self._operation(lambda: self.backups.remove(next(b for b in self.backups if b["volid"] == volume)))
         return httpx.Response(404, json={"data": None})
@@ -333,6 +343,8 @@ class FakePve:
             return httpx.Response(500, json={"errors": f"storage full on {SECRET_NODE}"})
         params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
         if "archive" in params:
+            if self.restore_blanks_config:
+                self.config_blanked.add(int(params["vmid"]))
             def restore():
                 self.restored.append(params)
                 self.snapshots.get(int(params["vmid"]), []).clear()

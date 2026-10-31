@@ -32,7 +32,7 @@ from .console import (
     greet_browser,
     relay,
 )
-from .db import ASSIGNED, CREATED, CREATING, DELETING, READY, RESTORING, Database, User
+from .db import ASSIGNED, CREATED, CREATING, DELETING, READY, RESTORE_FAILED, RESTORING, Database, User
 from .matrix import load_matrix
 from .profile import MAX_DISK_GB, MAX_DISKS, MAX_MEMORY_MB, MIN_MEMORY_MB, VM_NAME, choose_node, create_params
 from .pve import (
@@ -94,7 +94,7 @@ class CreateVmRequest(StrictModel):
 
 
 VmId = Annotated[int, FastApiPath(ge=100, le=999_999_999)]
-PUBLIC_STATUSES = {"running", "stopped", "paused", CREATING, DELETING, RESTORING}
+PUBLIC_STATUSES = {"running", "stopped", "paused", CREATING, DELETING, RESTORING, RESTORE_FAILED}
 
 
 def _public_status(status):
@@ -291,9 +291,12 @@ async def list_vms(request: Request):
         {"vmid": vmid, "name": owned[vmid]["name"], "status": RESTORING, **extra(vmid)}
         for vmid in restoring if owned[vmid]["state"] == READY
     ]
+    # リストアに失敗した VM も、管理者が回復するまで一覧に残す
+    failed = {vmid for vmid, row in owned.items() if row["restore_failed"] and row["state"] == READY} - restoring
+    result += [{"vmid": vmid, "name": owned[vmid]["name"], "status": RESTORE_FAILED, **extra(vmid)} for vmid in failed]
     vms = [
         vm for vm in await state.pve.list_vms()
-        if vm.get("vmid") in owned and owned[vm["vmid"]]["state"] == READY and vm["vmid"] not in restoring
+        if vm.get("vmid") in owned and owned[vm["vmid"]]["state"] == READY and vm["vmid"] not in restoring | failed
     ]
     configs = await asyncio.gather(
         *(state.pve.vm_config(vm["vmid"], node=vm["node"]) for vm in vms), return_exceptions=True,
@@ -503,10 +506,6 @@ async def delete_vm(vmid: VmId, request: Request, delete_backups: bool = False):
         if has_unused_disk(config):
             result = "needs_admin"
             raise ApiError(409, "needs_admin")
-        backups = state.db.backups(vmid, actor.user.tenant_id, row["vm_uuid"])
-        if backups and not delete_backups:
-            result = "has_backups"
-            raise ApiError(409, "has_backups")
         status = await state.pve.vm_status(vmid)
         if status.get("status") != "stopped":
             result = "must_be_stopped"
@@ -515,11 +514,26 @@ async def delete_vm(vmid: VmId, request: Request, delete_backups: bool = False):
         if state.db.operation(vmid):
             result = "busy"
             raise ApiError(409, "busy")
-        if not state.db.mark_deleting(vmid, node):
+        # HA の変更は確認と依頼の間に ha_lock を持つ。削除中の VM へ HA を設定させない
+        async with state.ha_lock:
+            marked = state.db.mark_deleting(vmid, node)
+        if not marked:
             result = "not_found"
             raise ApiError(404, "not_found")
         row["node"] = node
         result = "deleting"
+        # 印を付けたあとはバックアップが増えない。処理の完了との競合を避けるため、ここで読む
+        backups = state.db.backups(vmid, actor.user.tenant_id, row["vm_uuid"])
+        if backups and not delete_backups:
+            state.db.cancel_deleting(vmid, row["reservation"])
+            result = "has_backups"
+            raise ApiError(409, "has_backups")
+        # モードを下げたテナントでも消せるよう、モードではなくロールで判断する
+        role_capabilities = state.matrix.capabilities_for(actor.user.roles, max(state.matrix.approved_steps))
+        if backups and "vm.backup.delete" not in role_capabilities:
+            state.db.cancel_deleting(vmid, row["reservation"])
+            result = "backups_forbidden"
+            raise ApiError(403, "backups_forbidden")
         if backups:
             _track(state, protection.delete_backups_then_vm(
                 state, {**row, "tenant": actor.user.tenant}, backups, actor.user.username,

@@ -2,7 +2,7 @@ import { initProtection, protectButton, updateProtection } from "/protection.js"
 
 const $ = (id) => document.getElementById(id);
 
-const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中", restoring: "リストア中" };
+const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中", restoring: "リストア中", restore_failed: "復旧待ち" };
 const CREATE_ERRORS = {
   vmid_in_use: "この VM ID はすでに使われています。",
   invalid_request: "入力内容を確認してください。",
@@ -13,6 +13,7 @@ const DELETE_ERRORS = {
   must_be_stopped: "停止してから削除してください。",
   busy: "別の処理を実行中です。終わってから削除してください。",
   needs_admin: "確認が必要なディスクがあるため削除できません。管理者に連絡してください。",
+  backups_forbidden: "バックアップがあるため削除できません。バックアップを管理できる利用者に依頼してください。",
 };
 const POWER_ACTIONS = [
   { action: "start", label: "起動", when: ["stopped", "paused"] },
@@ -162,7 +163,7 @@ function vmRow(vm) {
 
   const actions = document.createElement("div");
   actions.className = "actions";
-  if (["creating", "deleting", "restoring"].includes(vm.status)) {
+  if (["creating", "deleting", "restoring", "restore_failed"].includes(vm.status)) {
     row.insertCell().append(actions);
     return row;
   }
