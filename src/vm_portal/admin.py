@@ -68,6 +68,7 @@ def _parser():
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
+    commands.add_parser("vm-operation-clear").add_argument("vmid", type=int)
     desktop = commands.add_parser("desktop-bind")
     desktop.add_argument("username")
     desktop.add_argument("vmid", type=int)
@@ -245,6 +246,9 @@ def _apply(args, db, matrix, pve):
             return f"vm:{args.vmid}", args.tenant, "ok"
         case "vm-unassign":
             _require_change(db.unassign_vm(args.vmid), args.vmid)
+            return f"vm:{args.vmid}", None, "ok"
+        case "vm-operation-clear":
+            _require_change(db.clear_operation(args.vmid), args.vmid)
             return f"vm:{args.vmid}", None, "ok"
         case "desktop-bind":
             user = db.user_by_name(args.username)

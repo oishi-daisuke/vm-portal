@@ -1,12 +1,13 @@
 """実 PVE でステップ3のトークンの権限の範囲を確認する。"""
 import asyncio
+import time
 
 import pytest
 
-from tests.live import ssh
+from tests.live import free_test_vmids, ssh
 from vm_portal.config import REPO_ROOT
 from vm_portal.matrix import load_matrix
-from vm_portal.pve import PveError
+from vm_portal.pve import PveError, task_succeeded, vm_identity
 
 pytestmark = pytest.mark.contract
 
@@ -71,3 +72,51 @@ def test_crs_is_set_by_admin(env):
     # REQ-306: 動的配置は基盤側の設定で、ポータルのトークンには Sys.Modify がない
     output = ssh(env, env["PVE_SSH_TARGET"], "pvesh get /cluster/options --output-format json")
     assert '"ha":"dynamic"' in output.replace(" ", "")
+
+
+@pytest.fixture(scope="module")
+def protected_vm(env, pve_factory):
+    """ポータルの API で、ディスクのある小さい VM を作る。"""
+    vmid = free_test_vmids(env)[0]
+    node = env["PORTAL_VM_NODES"].split(",")[0]
+    params = {
+        "vmid": vmid, "name": "contract-step3", "memory": 256, "cores": 1, "ostype": "other",
+        "scsihw": "virtio-scsi-single", "scsi0": f"{env['PORTAL_VM_STORAGE']}:1,format=qcow2",
+    }
+    wait_task(pve_factory, node, run(lambda pve: pve.create_vm(node, params), pve_factory))
+    yield {"vmid": vmid, "node": node}
+    wait_task(pve_factory, node, run(lambda pve: pve.delete_vm(vmid, node), pve_factory))
+
+
+def wait_task(pve_factory, node, upid, seconds=180):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        task = run(lambda pve: pve.task_status(node, upid), pve_factory)
+        if task.get("status") == "stopped":
+            assert task_succeeded(task), task
+            return
+        time.sleep(1)
+    pytest.fail("タスクが終わりません")
+
+
+def snapshot_names(pve_factory, vmid, node):
+    items = run(lambda pve: pve.list_snapshots(vmid, node), pve_factory)
+    return [item["name"] for item in items if item["name"] != "current"]
+
+
+def test_snapshot_lifecycle_with_portal_token(pve_factory, protected_vm):
+    vmid, node = protected_vm["vmid"], protected_vm["node"]
+    before = vm_identity(run(lambda pve: pve.vm_config(vmid, node=node), pve_factory))
+    for name in ("vpcontractone", "vpcontracttwo"):
+        wait_task(pve_factory, node, run(lambda pve: pve.create_snapshot(vmid, node, name), pve_factory))
+    items = run(lambda pve: pve.list_snapshots(vmid, node), pve_factory)
+    # メモリを保存しない
+    assert all(not item.get("vmstate") for item in items)
+    # PVE の一覧の順番は決まっていない
+    assert set(snapshot_names(pve_factory, vmid, node)) == {"vpcontractone", "vpcontracttwo"}
+    # 最新ではないスナップショットにも戻せる。VM の固有値は変わらない
+    wait_task(pve_factory, node, run(lambda pve: pve.rollback_snapshot(vmid, node, "vpcontractone"), pve_factory))
+    assert vm_identity(run(lambda pve: pve.vm_config(vmid, node=node), pve_factory)) == before
+    for name in ("vpcontracttwo", "vpcontractone"):
+        wait_task(pve_factory, node, run(lambda pve: pve.delete_snapshot(vmid, node, name), pve_factory))
+    assert snapshot_names(pve_factory, vmid, node) == []

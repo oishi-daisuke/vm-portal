@@ -3,6 +3,7 @@ import pytest
 from fastapi.routing import APIRoute
 from starlette.routing import Mount
 
+from tests.fakes import STEP3_VM_PATHS
 from vm_portal.app import PUBLIC, SESSION
 from vm_portal.config import REPO_ROOT
 from vm_portal.matrix import load_matrix
@@ -45,7 +46,8 @@ def test_every_route_declares_authorization(app):
 
 
 def test_every_vm_route_is_covered_here(app):
-    covered = {path for _method, path, _body, _status in REQUESTS} | {"/api/vms"}
+    # ステップ3の経路は tests/security/test_step3_*.py で確認する
+    covered = {path for _method, path, _body, _status in REQUESTS} | {"/api/vms"} | STEP3_VM_PATHS
     declared = {
         route.path for route in api_routes(app)
         if route.path.startswith("/api/vms") and not route.path.endswith("/console")

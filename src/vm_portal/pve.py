@@ -167,6 +167,19 @@ class PveClient(PveHttp):
             "DELETE", f"/nodes/{node}/qemu/{vmid}", params={"purge": 1, "destroy-unreferenced-disks": 0},
         )
 
+    async def list_snapshots(self, vmid, node):
+        return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/snapshot")
+
+    async def create_snapshot(self, vmid, node, snapname):
+        """メモリは保存しない。タスクの UPID を返す。"""
+        return await self._request("POST", f"/nodes/{node}/qemu/{vmid}/snapshot", data={"snapname": snapname})
+
+    async def delete_snapshot(self, vmid, node, snapname):
+        return await self._request("DELETE", f"/nodes/{node}/qemu/{vmid}/snapshot/{snapname}")
+
+    async def rollback_snapshot(self, vmid, node, snapname):
+        return await self._request("POST", f"/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/rollback")
+
     async def task_status(self, node, upid):
         return await self._request("GET", f"/nodes/{node}/tasks/{quote(upid, safe='')}/status")
 
