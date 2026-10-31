@@ -102,6 +102,12 @@ dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .message { margin: 0 0 12px; padding: 8px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
 .error { margin: 8px 0 0; color: var(--danger); font-size: 0.875rem; }
 
+.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.limits div { padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.limits dt { font-size: 0.8125rem; color: var(--muted); }
+.limits dd { margin: 2px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hint { margin: 0 0 4px; font-size: 0.875rem; color: var(--muted); }
+
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 table { width: 100%; border-collapse: collapse; }
 th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }

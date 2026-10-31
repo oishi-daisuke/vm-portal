@@ -2,9 +2,7 @@ const $ = (id) => document.getElementById(id);
 
 const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中" };
 const CREATE_ERRORS = {
-  vmid_out_of_range: "この VM ID は利用できません。割り当てられた範囲を確認してください。",
   vmid_in_use: "この VM ID はすでに使われています。",
-  quota_exceeded: "利用できる上限を超えています。",
   invalid_request: "入力内容を確認してください。",
   not_configured: "作成の設定が完了していません。管理者に連絡してください。",
 };
@@ -18,6 +16,7 @@ const POWER_ACTIONS = [
 
 let capabilities = [];
 let refreshTimer = null;
+let limits = null;
 
 async function api(path, options = {}) {
   const init = { method: options.method || "GET", headers: {} };
@@ -53,6 +52,59 @@ function actionButton(vm, spec) {
     setTimeout(loadVms, 2000);
   });
   return button;
+}
+
+function rangeText() {
+  return limits.vmid_min === null ? "未設定" : `${limits.vmid_min}〜${limits.vmid_max}`;
+}
+
+function remaining(item) {
+  return Math.max(item.limit - item.used, 0);
+}
+
+function renderLimits() {
+  $("limits").hidden = !limits;
+  if (!limits) return;
+  const items = [
+    ["VM ID の範囲", rangeText()],
+    ["VM 数", `${limits.vms.used} / ${limits.vms.limit} 台`],
+    ["メモリ", `${limits.memory_mb.used} / ${limits.memory_mb.limit} MB`],
+    ["ディスク", `${limits.disk_gb.used} / ${limits.disk_gb.limit} GB`],
+  ];
+  $("limits").replaceChildren(...items.map(([label, value]) => {
+    const item = document.createElement("div");
+    const term = document.createElement("dt");
+    const detail = document.createElement("dd");
+    term.textContent = label;
+    detail.textContent = value;
+    item.append(term, detail);
+    return item;
+  }));
+}
+
+// サーバーは上限超過だけを返すため、最新の使用量と比べて、どの上限かを示す
+function quotaMessage(body) {
+  const diskGb = body.disks.reduce((total, disk) => total + disk.size_gb, 0);
+  const problems = [];
+  if (limits.vms.used + 1 > limits.vms.limit) {
+    problems.push(`VM 数の上限に達しています（上限 ${limits.vms.limit} 台、使用中 ${limits.vms.used} 台）。`);
+  }
+  if (limits.memory_mb.used + body.memory_mb > limits.memory_mb.limit) {
+    problems.push(`メモリの上限を超えます（上限 ${limits.memory_mb.limit} MB、使用中 ${limits.memory_mb.used} MB、今回の指定 ${body.memory_mb} MB）。`);
+  }
+  if (limits.disk_gb.used + diskGb > limits.disk_gb.limit) {
+    problems.push(`ディスクの上限を超えます（上限 ${limits.disk_gb.limit} GB、使用中 ${limits.disk_gb.used} GB、今回の指定 ${diskGb} GB）。`);
+  }
+  return problems.join(" ") || "利用できる上限を超えています。";
+}
+
+async function createErrorMessage(code, body) {
+  if (code === "vmid_out_of_range" || code === "quota_exceeded") {
+    await refreshAccount();
+    if (limits && code === "vmid_out_of_range") return `この VM ID は利用できません。利用できる範囲は ${rangeText()} です。`;
+    if (limits) return quotaMessage(body);
+  }
+  return CREATE_ERRORS[code] || "作成に失敗しました。";
 }
 
 function deleteButton(vm) {
@@ -115,7 +167,21 @@ function vmRow(vm) {
   return row;
 }
 
+function applyAccount(me) {
+  capabilities = me.capabilities;
+  limits = me.limits || null;
+  $("who").textContent = me.tenant ? `${me.username}（${me.tenant}）` : me.username;
+  $("create").hidden = !capabilities.includes("vm.create");
+  renderLimits();
+}
+
+async function refreshAccount() {
+  const response = await api("/api/me");
+  if (response.ok) applyAccount(await response.json());
+}
+
 async function loadVms() {
+  await refreshAccount();
   const response = await api("/api/vms");
   if (response.status === 401) return showLogin();
   if (!response.ok) return showMessage("仮想マシンの一覧を取得できませんでした。");
@@ -131,12 +197,10 @@ async function loadVms() {
 }
 
 async function showPortal(me) {
-  capabilities = me.capabilities;
-  $("who").textContent = me.tenant ? `${me.username}（${me.tenant}）` : me.username;
+  applyAccount(me);
   $("login").hidden = true;
   $("account").hidden = false;
   $("vms").hidden = false;
-  $("create").hidden = !capabilities.includes("vm.create");
   showMessage("");
   await loadVms();
 }
@@ -174,6 +238,15 @@ $("create").addEventListener("click", async () => {
   if (!isos.ok || !networks.ok) return showMessage("作成に必要な情報を取得できませんでした。");
   fillSelect($("vm-iso"), await isos.json());
   fillSelect($("vm-network"), await networks.json());
+  await refreshAccount();
+  if (limits) {
+    const memory = remaining(limits.memory_mb);
+    const disk = remaining(limits.disk_gb);
+    $("create-hint").textContent = `VM ID: ${rangeText()}。残り: ${remaining(limits.vms)} 台、メモリ ${memory} MB、ディスク ${disk} GB`;
+    // 初期値が残りの上限を超えないようにする
+    $("vm-memory").value = Math.max(Math.min(2048, Math.floor(memory / 256) * 256), 256);
+    $("vm-disks").value = Math.max(Math.min(32, disk), 1);
+  }
   $("create-dialog").showModal();
 });
 
@@ -193,7 +266,7 @@ $("create-form").addEventListener("submit", async (event) => {
   if (response.status === 401) return showLogin();
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    $("create-error").textContent = CREATE_ERRORS[error.error] || "作成に失敗しました。";
+    $("create-error").textContent = await createErrorMessage(error.error, body);
     $("create-error").hidden = false;
     return;
   }

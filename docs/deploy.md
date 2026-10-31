@@ -77,7 +77,7 @@ sudo vm-portal-admin network-add vlan100 --name "業務 LAN" --bridge vmbr0 --ta
 sudo vm-portal-admin network-allow vlan100 --tenant テナント名
 ```
 
-クォータの既定は 0 で、設定するまで VM を作成できません。
+クォータの既定は 0 で、設定するまで VM を作成できません。割り当てた VM も VM 数、メモリ、ディスクの使用量に数えます。v0.1.0 から移行した VM はメモリとディスクが 0 のままなので、`vm-unassign` と `vm-assign` で登録し直します。
 
 ## テスト
 

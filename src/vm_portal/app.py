@@ -203,11 +203,15 @@ def logout(request: Request, response: Response):
 @routes.secured("GET", "/api/me", SESSION)
 def me(request: Request):
     actor = request.state.actor
-    return {
+    body = {
         "username": actor.user.username,
         "tenant": actor.user.tenant,
         "capabilities": sorted(actor.capabilities),
     }
+    # 作成できる利用者にだけ、自テナントの範囲と上限を返す
+    if "vm.create" in actor.capabilities:
+        body["limits"] = request.app.state.db.tenant_limits(actor.user.tenant_id)
+    return body
 
 
 def _own_vm_or_404(request, vmid):

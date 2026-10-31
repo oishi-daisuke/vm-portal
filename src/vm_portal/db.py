@@ -194,6 +194,22 @@ class Database:
             (vms, memory_mb, disk_gb, name),
         )
 
+    def tenant_limits(self, tenant_id):
+        """テナントの VM ID の範囲、上限、使用量を返す。作成中の VM も使用量に数える。"""
+        tenant = self._execute("SELECT * FROM tenants WHERE id = ?", (tenant_id,))[0]
+        used = self._execute(
+            "SELECT count(*) AS vms, coalesce(sum(memory_mb), 0) AS memory, "
+            "coalesce(sum(disk_gb), 0) AS disk FROM vm_ownership WHERE tenant_id = ?",
+            (tenant_id,),
+        )[0]
+        return {
+            "vmid_min": tenant["vmid_min"],
+            "vmid_max": tenant["vmid_max"],
+            "vms": {"limit": tenant["quota_vms"], "used": used["vms"]},
+            "memory_mb": {"limit": tenant["quota_memory_mb"], "used": used["memory"]},
+            "disk_gb": {"limit": tenant["quota_disk_gb"], "used": used["disk"]},
+        }
+
     # 利用者
     def add_user(self, username, password_hash, tenant_id, roles):
         conn = self._connect()

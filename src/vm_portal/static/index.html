@@ -34,6 +34,7 @@
           <button id="refresh" type="button" class="quiet">更新</button>
         </div>
       </div>
+      <dl id="limits" class="limits" hidden></dl>
       <p id="message" class="message" role="status" hidden></p>
       <p id="empty" hidden>利用できる仮想マシンはありません。</p>
       <div class="table-wrap">
@@ -50,6 +51,7 @@
   <dialog id="create-dialog">
     <form id="create-form" class="card" method="dialog">
       <h2>仮想マシンの作成</h2>
+      <p id="create-hint" class="hint"></p>
       <label for="vm-id">VM ID</label>
       <input id="vm-id" type="number" required min="100">
       <label for="vm-name">名前</label>

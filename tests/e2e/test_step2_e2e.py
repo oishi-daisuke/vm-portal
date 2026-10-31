@@ -34,7 +34,7 @@ def step2(env):
     admin(f"iso-add e2e-iso --name 'E2E ISO' --volid {storage}:iso/{ISO_FILE}")
     admin("network-add e2e-lan --name 'E2E LAN' --bridge vmbr0")
     admin(f"network-allow e2e-lan --tenant {TENANT}")
-    yield {"first": first, "second": first + 1, "outside": other_vmid, "admin": admin}
+    yield {"first": first, "second": first + 1, "last": last, "outside": other_vmid, "admin": admin}
     admin(f"user-delete {USER}")
     admin(f"network-deny e2e-lan --tenant {TENANT}")
     admin("network-delete e2e-lan")
@@ -76,20 +76,31 @@ def test_mode_switch_and_vm_lifecycle(page, origin, step2, internal_words, env):
     # モード 1: 作成の入口がなく、API も拒否する
     sign_in(page, origin)
     expect(page.get_by_role("button", name="仮想マシンを作成")).to_be_hidden()
+    expect(page.locator("#limits")).to_be_hidden()
 
     # モード 2 に切り替えると、再ログインなしで使えるようになる
     admin(f"tenant-mode 2 --tenant {TENANT}")
     page.reload()
     expect(page.get_by_role("button", name="仮想マシンを作成")).to_be_visible()
 
+    # 自テナントの範囲と上限が一覧に表示される
+    limits = page.locator("#limits")
+    expect(limits).to_contain_text(f"{first}〜{step2['last']}")
+    expect(limits).to_contain_text("0 / 1 台")
+    expect(limits).to_contain_text("0 / 512 MB")
+    expect(limits).to_contain_text("0 / 2 GB")
+
     # 範囲外の VM ID は拒否される
     fill_create(page, step2["outside"])
-    expect(page.locator("#create-error")).to_contain_text("利用できません")
+    expect(page.locator("#create-error")).to_contain_text(f"利用できる範囲は {first}〜{step2['last']} です")
     page.locator("#create-cancel").click()
 
-    # クォータを超えると拒否される
+    # クォータを超えると、どの上限かを示して拒否される
     fill_create(page, first, memory="768")
-    expect(page.locator("#create-error")).to_contain_text("上限")
+    expect(page.locator("#create-error")).to_have_text("メモリの上限を超えます（上限 512 MB、使用中 0 MB、今回の指定 768 MB）。")
+    page.locator("#create-cancel").click()
+    fill_create(page, first, disks="3")
+    expect(page.locator("#create-error")).to_have_text("ディスクの上限を超えます（上限 2 GB、使用中 0 GB、今回の指定 3 GB）。")
     page.locator("#create-cancel").click()
 
     # 作成
@@ -97,6 +108,9 @@ def test_mode_switch_and_vm_lifecycle(page, origin, step2, internal_words, env):
     expect(page.locator("#message")).to_contain_text("作成を受け付けました")
     expect(status_cell(page, first)).to_have_text("停止", timeout=120_000)
     expect(page.locator(f'tr[data-vmid="{first}"] td').nth(1)).to_have_text("e2e-created")
+    expect(limits).to_contain_text("1 / 1 台")
+    expect(limits).to_contain_text("512 / 512 MB")
+    expect(limits).to_contain_text("2 / 2 GB")
 
     # PVE に固定値で作られている
     config = ssh(env, env["PVE_SSH_TARGET"], f"pvesh get /cluster/resources --type vm --output-format json | python3 -c \"import json,sys; print([v['node'] for v in json.load(sys.stdin) if v['vmid']=={first}][0])\"").strip()
@@ -104,7 +118,7 @@ def test_mode_switch_and_vm_lifecycle(page, origin, step2, internal_words, env):
 
     # 台数のクォータで 2 台目を拒否する
     fill_create(page, second, name="e2e-second", disks="1", memory="256")
-    expect(page.locator("#create-error")).to_contain_text("上限")
+    expect(page.locator("#create-error")).to_contain_text("VM 数の上限に達しています（上限 1 台、使用中 1 台）。")
     page.locator("#create-cancel").click()
 
     # 起動してコンソールを開ける。稼働中は削除できない
