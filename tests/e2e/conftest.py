@@ -1,15 +1,14 @@
 """デプロイ済みのポータルと実 PVE を使うテストの準備。"""
-import secrets
 import shlex
 
 import httpx
 import pytest
 from playwright.sync_api import sync_playwright
 
+from tests.live import E2E_PASSWORD as PASSWORD
 from tests.live import create_test_vm, destroy_test_vm, free_test_vmids, load_env, ssh
 
 ENV = load_env()
-PASSWORD = secrets.token_urlsafe(18)
 
 
 @pytest.fixture(scope="session")

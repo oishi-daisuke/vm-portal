@@ -1,9 +1,13 @@
 """検証環境へ接続するテストの共通処理。接続先は .env から読む。"""
 import os
 import re
+import secrets
 import subprocess
 
 from vm_portal.config import REPO_ROOT
+
+# 実行ごとに作るテスト用のパスワード。conftest に置くと二重に読み込まれて値がずれる
+E2E_PASSWORD = secrets.token_urlsafe(18)
 
 
 def load_env():

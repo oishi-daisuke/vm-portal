@@ -3,9 +3,10 @@ import re
 import time
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
-from tests.e2e.conftest import PASSWORD
+from tests.live import E2E_PASSWORD as PASSWORD
 from tests.live import ssh
 
 pytestmark = pytest.mark.e2e
@@ -46,7 +47,10 @@ def test_full_flow_without_leaks(page, origin, tenants, internal_words):
 
     def on_response(response):
         if response.url.startswith(origin) and "/novnc/" not in response.url:
-            captured.append(f"{response.url}\n{response.all_headers()}\n{response.text()}")
+            try:
+                captured.append(f"{response.url}\n{response.all_headers()}\n{response.text()}")
+            except PlaywrightError:
+                pass  # ポップアップを閉じた後に届いた応答は本文を読めない
 
     def watch(target):
         target.on("response", on_response)
