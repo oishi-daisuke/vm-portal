@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from tests.live import create_test_vm, destroy_test_vm, free_test_vmids, load_env, ssh
-from vm_portal.pve import PveClient
+from vm_portal.pve import PveClient, PveHaClient
 
 TEST_VM_NAME = "vm-portal-contract"
 ENV = load_env()
@@ -27,6 +27,11 @@ def ca_file(env, tmp_path_factory):
 @pytest.fixture(scope="session")
 def pve_factory(env, ca_file):
     return lambda: PveClient(env["PVE_API_URL"], env["PVE_TOKEN_ID"], env["PVE_TOKEN_SECRET"], ca_file)
+
+
+@pytest.fixture(scope="session")
+def ha_factory(env, ca_file):
+    return lambda: PveHaClient(env["PVE_API_URL"], env["PVE_HA_TOKEN_ID"], env["PVE_HA_TOKEN_SECRET"], ca_file)
 
 
 @pytest.fixture(scope="session")

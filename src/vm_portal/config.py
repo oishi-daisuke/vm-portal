@@ -50,6 +50,8 @@ class Settings:
     vm_cores: int = 2
     vm_task_seconds: float = 600
     vm_poll_seconds: float = 2
+    pve_ha_token_id: str = ""
+    pve_ha_token_secret: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls, env=None):
@@ -64,4 +66,6 @@ class Settings:
             matrix_file=env.get("PORTAL_MATRIX_FILE") or cls.matrix_file,
             vm_nodes=tuple(node.strip() for node in env.get("PORTAL_VM_NODES", "").split(",") if node.strip()),
             vm_storage=env.get("PORTAL_VM_STORAGE", "").strip(),
+            pve_ha_token_id=env.get("PVE_HA_TOKEN_ID", "").strip(),
+            pve_ha_token_secret=env.get("PVE_HA_TOKEN_SECRET", "").strip(),
         )

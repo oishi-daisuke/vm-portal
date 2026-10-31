@@ -40,3 +40,5 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-304 | vm.affinity.* | - | - | - | - | - | - | 未着手 |
 | REQ-305 | vm.ha.read, vm.affinity.read, never_exposed | - | - | n/a | - | n/a | - | 未着手 |
 | REQ-306 | admin_only | - | n/a | - | n/a | - | n/a | 未着手 |
+| REQ-307 | vm.snapshot.*, vm.backup.* | - | - | n/a | - | - | n/a | 未着手 |
+| REQ-308 | portal_internal: vm.delete.backups | - | - | - | - | - | n/a | 未着手 |

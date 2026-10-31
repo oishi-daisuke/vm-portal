@@ -1,3 +1,4 @@
+import dataclasses
 import sqlite3
 
 import pytest
@@ -36,11 +37,16 @@ def test_repository_matrix_enables_approved_steps_only():
     matrix = load_matrix(MATRIX)
     step1 = {"vm.list", "vm.status", "vm.power", "vm.console"}
     step2 = {"vm.create", "vm.delete", "catalog.iso", "catalog.network"}
+    step3 = {
+        "vm.snapshot.read", "vm.snapshot.write", "vm.snapshot.rollback",
+        "vm.backup.read", "vm.backup.run", "vm.backup.restore", "vm.backup.delete",
+        "vm.ha.read", "vm.ha.write", "vm.affinity.read", "vm.affinity.write",
+    }
     assert matrix.capabilities_for(["step1-operator"], 3) == step1
     assert matrix.capabilities_for(["step3-manager"], 1) == step1
-    # ステップ3は未承認のため、モード 3 でも有効にならない
-    assert matrix.capabilities_for(["step3-manager"], 3) == step1 | step2
-    assert matrix.approved_steps == {0, 1, 2}
+    assert matrix.capabilities_for(["step3-manager"], 2) == step1 | step2
+    assert matrix.capabilities_for(["step3-manager"], 3) == step1 | step2 | step3
+    assert matrix.approved_steps == {0, 1, 2, 3}
     assert matrix.capabilities_for(["desktop-user"], 0) == {"desktop.console"}
     assert matrix.capabilities_for(["step3-manager"], 0) == frozenset()
 
@@ -50,6 +56,22 @@ def test_token_privileges_are_cumulative():
     assert matrix.privileges_for_mode(1) == {"VM.Audit", "VM.Console", "VM.PowerMgmt"}
     assert {"VM.Allocate", "SDN.Use"} <= matrix.privileges_for_mode(2)
     assert "VM.Config.CDROM" not in matrix.privileges_for_mode(2)
+    assert {"VM.Snapshot", "VM.Backup"} <= matrix.privileges_for_mode(3)
+    # VM.Snapshot だけでロールバックできるため、トークンに付けない
+    assert "VM.Snapshot.Rollback" not in matrix.privileges_for_mode(3)
+
+
+def test_ha_token_is_separate_and_needed_only_for_mode_3():
+    matrix = load_matrix(MATRIX)
+    assert matrix.ha_privileges_for_mode(2) == frozenset()
+    assert matrix.ha_privileges_for_mode(3) == {"Sys.Audit", "Sys.Console"}
+    # Sys の権限を VM 用のトークンに混ぜない
+    assert not {name for name in matrix.privileges_for_mode(3) if name.startswith("Sys.")}
+
+
+def test_ha_token_secret_is_hidden_from_repr(tmp_path):
+    settings = dataclasses.replace(settings_for(tmp_path), pve_ha_token_secret="ha-secret-value")
+    assert "ha-secret-value" not in repr(settings)
 
 
 def test_unknown_role_gets_nothing():
@@ -196,12 +218,13 @@ def test_audit_log_is_append_only(db):
 
 
 # 管理者用 CLI
-STEP2_PRIVILEGES = load_matrix(MATRIX).privileges_for_mode(2)
+STEP3_PRIVILEGES = load_matrix(MATRIX).privileges_for_mode(3)
 
 
 class FakeAccess:
-    def __init__(self, privileges=STEP2_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False):
+    def __init__(self, privileges=STEP3_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False, ha_held=None):
         self.held = frozenset(privileges)
+        self.ha_held = {"Sys.Audit": 0, "Sys.Console": 0} if ha_held is None else ha_held
         self.existing = set(existing)
         self.unreachable = unreachable
         self.isos = isos
@@ -216,6 +239,9 @@ class FakeAccess:
         if self.unreachable:
             raise SystemExit("PVE に問い合わせできません")
         return self.held
+
+    def ha_privileges(self):
+        return self.ha_held
 
     def vmids(self):
         return self.existing
@@ -284,7 +310,31 @@ def test_admin_cli_refuses_mode_without_token_privileges(db):
     assert mode_of(db, "tenant-a") == 1
 
 
-@pytest.mark.parametrize("mode", [-1, 3, 4])
+def test_admin_cli_allows_mode_3_with_both_tokens(db):
+    admin.run(["tenant-mode", "3", "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())
+    assert mode_of(db, "tenant-a") == 3
+
+
+@pytest.mark.parametrize("ha_held,message", [
+    ({"Sys.Audit": 0}, "権限が足りません"),
+    ({}, "権限が足りません"),
+    ({"Sys.Audit": 1, "Sys.Console": 1}, "継承"),
+])
+def test_admin_cli_refuses_mode_3_with_unsafe_ha_token(db, ha_held, message):
+    with pytest.raises(SystemExit, match=message):
+        admin.run(["tenant-mode", "3", "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess(ha_held=ha_held))
+    assert mode_of(db, "tenant-a") == 1
+
+
+def test_admin_cli_lists_ha_privileges_only_for_mode_3(db, capsys):
+    matrix = load_matrix(MATRIX)
+    admin.run(["token-privileges", "2"], db, matrix, FakeAccess())
+    assert "portal-ha" not in capsys.readouterr().out
+    admin.run(["token-privileges", "3"], db, matrix, FakeAccess())
+    assert "portal-ha: Sys.Audit,Sys.Console" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [-1, 4])
 def test_admin_cli_refuses_unapproved_mode(db, mode):
     with pytest.raises(SystemExit):
         admin.run(["tenant-mode", str(mode), "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())

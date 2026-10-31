@@ -9,7 +9,7 @@ status:
   step0: approved
   step1: approved
   step2: approved
-  step3: proposal
+  step3: approved
 pve_minimum: "9.2"
 schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
 
@@ -55,14 +55,19 @@ pve_tokens:
         - VM.Config.Options
         - Datastore.AllocateSpace
         - SDN.Use
-      3: [VM.Snapshot, VM.Snapshot.Rollback, VM.Backup]
+      3: [VM.Snapshot, VM.Backup]
   portal-ha:
+    user: vm-portal-ha@pve
     privsep: true
     acl_path: /
+    # ユーザーとトークンの ACL を継承なしにする。シェル系の API は /nodes/{node} の Sys.Console を要求するため、呼べない（PVE 9.2.25 で確認）
+    propagate: false
     enabled_from_step: 3
     privileges_by_step:
       3: [Sys.Audit, Sys.Console]
-    note: Sys.Console はノードのコンソール API にも使う権限のため、HA 操作の経路だけで読み込む。
+    note: >-
+      HA の操作だけに使う別のクライアントで読み込む。同じプロセスで動くため、コードの誤りによる誤用は防げるが、ポータルの乗っ取りは防げない。
+      漏えいすると、HA の全リソースとルールの操作、クラスタ全体の watchdog の解除（disarm-ha）、クラスタ設定の参照ができる。PVE の権限では絞れない。
 
 # モードはテナントごとの提供形態。有効な capability は「ロール、モード以下のステップ、承認済みのステップ」の積とする。
 # モードの変更は管理者用 CLI だけで行い、利用者の経路を持たない。
@@ -77,13 +82,29 @@ portal_internal:
     evidence: contract-test
     note: トークン自身の権限を読み、モードに必要な権限があるかを確認する。
   task.status:
-    requirements: [REQ-201, REQ-209]
+    requirements: [REQ-201, REQ-209, REQ-301, REQ-302]
     token: portal-vm
     api:
       - {method: GET, path: "/nodes/{node}/tasks/{upid}/status"}
     pve_privileges: []
     evidence: contract-test
-    note: ポータルが始めた作成と削除のタスクの結果を読む。自分のタスクは追加の権限なしで読める（PVE 9.2.25 で確認）。UPID は利用者へ返さない。
+    note: ポータルが始めたタスクの結果を読む。自分のタスクは追加の権限なしで読める（PVE 9.2.25 で確認）。UPID は利用者へ返さない。
+  vm.delete.backups:
+    requirements: [REQ-308]
+    token: portal-vm
+    api:
+      - {method: DELETE, path: "/nodes/{node}/storage/{storage}/content/{volume}"}
+    pve_privileges: [VM.Backup, Datastore.AllocateSpace]
+    evidence: contract-test
+    note: VM の削除の確認で同意されたときに、ポータルの DB にある、その VM のバックアップだけを先に削除する。トークンから VM.Backup を外すと削除できず、VM の削除も止まる。
+  vm.delete.rules:
+    requirements: [REQ-304]
+    token: portal-ha
+    api:
+      - {method: DELETE, path: "/cluster/ha/rules/{rule}"}
+    pve_privileges: [Sys.Console]
+    evidence: contract-test
+    note: VM の削除の purge で PVE がルールから外す。残りが 1 台になったルールは無効のまま残るため、ポータルが削除する。
 
 capabilities:
   desktop.console:
@@ -185,7 +206,9 @@ capabilities:
     pve_privileges: [VM.Allocate]
     evidence: contract-test
     deny_params: [skiplock]
-    note: ポータルが作成した停止中の VM だけを対象にする。管理者が割り当てた VM は削除させない。
+    note: >-
+      ポータルが作成した停止中の VM だけを対象にする。管理者が割り当てた VM は削除させない。
+      設定に unused のディスクがあれば削除しない。リストアで同じ VM ID の別のディスクが取り込まれることがあるため（PVE 9.2.25 で確認）。管理者が確認する。
   catalog.iso:
     step: 2
     requirements: [REQ-203]
@@ -209,60 +232,73 @@ capabilities:
 
   vm.snapshot.read:
     step: 3
-    requirements: [REQ-301]
+    requirements: [REQ-301, REQ-307]
     token: portal-vm
     api:
       - {method: GET, path: "/nodes/{node}/qemu/{vmid}/snapshot"}
     pve_privileges: [VM.Audit]
-    evidence: schema
+    evidence: contract-test
+    expose: [snapshot_id, 表示名, 作成日時, 処理の状態]
+    hide: [snapname, description, parent, vmstate, digest, 管理者が作ったスナップショット]
+    note: 所有権はポータルの DB で持つ。PVE の一覧は、残っているかどうかの確認にだけ使う。
   vm.snapshot.write:
     step: 3
-    requirements: [REQ-301]
+    requirements: [REQ-301, REQ-307]
     token: portal-vm
     api:
       - {method: POST, path: "/nodes/{node}/qemu/{vmid}/snapshot"}
       - {method: DELETE, path: "/nodes/{node}/qemu/{vmid}/snapshot/{snapname}"}
     pve_privileges: [VM.Snapshot]
-    evidence: schema
+    evidence: contract-test
+    user_input: [表示名]
+    set_by_portal: [snapname]
+    deny_params: [vmstate, description, force]
+    note: 表示名は PVE へ渡さない。メモリの保存（vmstate）はテナントの上限の外で容量を消費するため使わない。
   vm.snapshot.rollback:
     step: 3
     requirements: [REQ-301]
     token: portal-vm
     api:
       - {method: POST, path: "/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/rollback"}
-    pve_privileges: [VM.Snapshot.Rollback]
-    evidence: schema
+    pve_privileges: [VM.Snapshot]
+    evidence: contract-test
+    deny_params: [start]
+    note: VM.Snapshot だけで実行できるため、VM.Snapshot.Rollback はトークンに付けない。可否は capability で分ける。停止中の VM に限る。
   vm.backup.read:
     step: 3
-    requirements: [REQ-302]
+    requirements: [REQ-302, REQ-307]
     token: portal-vm
     api:
-      - {method: GET, path: "/nodes/{node}/storage/{storage}/content", params: {content: backup}}
+      - {method: GET, path: "/nodes/{node}/storage/{storage}/content", params: {content: backup, vmid: "{vmid}"}}
     pve_privileges: [Datastore.AllocateSpace]
     evidence: schema
-    expose: [backup_id, 作成日時, サイズ]
-    hide: [volid, storage, node]
-    note: VM ID で絞り込むだけでなく、応答も所有権で検証する。
+    expose: [backup_id, 作成日時, サイズ, 処理の状態]
+    hide: [volid, storage, node, notes, 管理者が取得したバックアップ]
+    note: 所有権はポータルの DB で「テナント、VM ID、VM の固有値」に結び付ける。VM ID で絞るだけでは、VM ID の再利用で前の VM のバックアップが見える。
   vm.backup.run:
     step: 3
-    requirements: [REQ-302]
+    requirements: [REQ-302, REQ-307]
     token: portal-vm
     api:
       - {method: POST, path: "/nodes/{node}/vzdump"}
     pve_privileges: [VM.Backup, Datastore.AllocateSpace]
-    evidence: schema
-    set_by_portal: [storage, mode, compress]
-    deny_params: [tmpdir, dumpdir, script, job-id, prune-backups, bwlimit, performance, ionice, stop, all, exclude]
+    evidence: contract-test
+    user_input: []
+    set_by_portal: [vmid, storage, "mode=snapshot", "compress=zstd", "remove=0"]
+    deny_params: [tmpdir, dumpdir, script, job-id, prune-backups, bwlimit, performance, ionice, stop, all, exclude, pool, node, mailto, notes-template, protected, stdout, fleecing, exclude-path]
+    note: ここに挙げた 5 つ以外は渡さない。完成したボリュームは、タスクの開始後に作られたものが 1 件だけのときに所有権へ結び付ける。
   vm.backup.restore:
     step: 3
     requirements: [REQ-302]
     token: portal-vm
     api:
-      - {method: POST, path: "/nodes/{node}/qemu", params: {archive: 所有権を検証したバックアップ, force: 1}}
-    pve_privileges: [VM.Backup]
-    pve_privileges_to_confirm: [Datastore.AllocateSpace, SDN.Use]
+      - {method: POST, path: "/nodes/{node}/qemu", params: {vmid: "{vmid}", archive: 所有権を検証したバックアップ, force: 1}}
+    pve_privileges: [VM.Backup, Datastore.AllocateSpace]
     evidence: contract-test
-    note: 同じ VM への上書きリストアに限る。他 VM のバックアップは指定できない。
+    deny_params: [start, live-restore, unique, storage, bwlimit, ha-managed, pool]
+    note: >-
+      停止中の同じ VM への上書きに限る。他 VM のバックアップは指定できない。スナップショットは消える（PVE 9.2.25 で確認）。
+      HA の設定と VM の固有値は変わらない。トークンの全権限で確認しており、1 権限ずつは外していない。
   vm.backup.delete:
     step: 3
     requirements: [REQ-302]
@@ -270,27 +306,31 @@ capabilities:
     api:
       - {method: DELETE, path: "/nodes/{node}/storage/{storage}/content/{volume}"}
     pve_privileges: [Datastore.AllocateSpace, VM.Backup]
-    evidence: schema
+    evidence: contract-test
   vm.ha.read:
     step: 3
     requirements: [REQ-303, REQ-305]
     token: portal-ha
     api:
-      - {method: GET, path: "/cluster/ha/resources/{sid}"}
+      - {method: GET, path: "/cluster/ha/resources"}
     pve_privileges: [Sys.Audit]
-    evidence: schema
+    evidence: contract-test
     expose: [enabled]
-    hide: [node, group, state の詳細]
+    hide: [sid, node, group, state の詳細, 他の VM の HA の状態]
   vm.ha.write:
     step: 3
     requirements: [REQ-303]
     token: portal-ha
     api:
-      - {method: POST, path: "/cluster/ha/resources", params: {sid: "vm:{vmid}"}}
+      - {method: POST, path: "/cluster/ha/resources"}
       - {method: DELETE, path: "/cluster/ha/resources/{sid}"}
     pve_privileges: [Sys.Console]
-    evidence: schema
-    note: 無効化の前に、対象 VM を含むアフィニティルールを更新または削除する。
+    evidence: contract-test
+    set_by_portal: [sid, state]
+    deny_params: [group, comment, failback, max_relocate, max_restart, auto-rebalance, type]
+    note: >-
+      state は VM の電源の状態に合わせ、有効にしても起動しない。ルールに含まれる VM の無効化は拒否する。
+      HA 有効な VM の電源操作は portal-vm の API のままで動く（PVE 9.2.25 で確認）。
   vm.affinity.read:
     step: 3
     requirements: [REQ-304, REQ-305]
@@ -298,22 +338,24 @@ capabilities:
     api:
       - {method: GET, path: "/cluster/ha/rules", params: {type: resource-affinity}}
     pve_privileges: [Sys.Audit]
-    evidence: schema
+    evidence: contract-test
     expose: [rule_id, vmids, affinity]
-    hide: [他テナントのルール, node-affinity ルール]
+    hide: [他テナントのルール, node-affinity ルール, digest, order, errors]
+    note: 所有権はポータルの DB で持つ。PVE の一覧は、残っているかどうかの確認にだけ使う。
   vm.affinity.write:
     step: 3
     requirements: [REQ-304]
     token: portal-ha
     api:
       - {method: POST, path: "/cluster/ha/rules", params: {type: resource-affinity}}
-      - {method: PUT, path: "/cluster/ha/rules/{rule}"}
+      - {method: PUT, path: "/cluster/ha/rules/{rule}", params: {type: resource-affinity}}
       - {method: DELETE, path: "/cluster/ha/rules/{rule}"}
     pve_privileges: [Sys.Console]
-    evidence: schema
+    evidence: contract-test
     user_input: [vmids, affinity]
     allowed_values: {affinity: [positive, negative]}
-    note: resources は同じテナントの HA 有効な VM のみ。ルール ID はポータルが採番する。
+    deny_params: [comment, disable, digest, delete, order, nodes, strict]
+    note: resources は同じテナントのポータルで作成した HA 有効な VM のみ。ルール ID はポータルが採番する。矛盾するルールが PVE で無効にならないよう、1 台の VM が入れるルールは 1 つまでとする。
 
 # 基盤側で管理者が設定する（ポータルからは変更しない）
 admin_only:
@@ -328,7 +370,15 @@ never_exposed:
   - /cluster/firewall と VM ファイアウォール
   - /nodes/{node}/termproxy、vncshell、spiceshell
   - /cluster/ha/resources/{sid}/migrate と relocate
+  - PUT /cluster/ha/resources/{sid}
   - /cluster/ha/rules の node-affinity
+  - /cluster/ha/groups
+  - /cluster/ha/status/arm-ha と disarm-ha
+  - PUT /nodes/{node}/qemu/{vmid}/snapshot/{snapname}/config
+  - /nodes/{node}/vzdump/extractconfig
+  - /nodes/{node}/storage/{storage}/prunebackups
+  - /nodes/{node}/storage/{storage}/file-restore 配下
+  - PUT と POST /nodes/{node}/storage/{storage}/content/{volume}
   - /nodes/{node}/qemu/{vmid}/migrate
   - /nodes/{node}/qemu/{vmid}/monitor
   - /nodes/{node}/qemu/{vmid}/agent 配下

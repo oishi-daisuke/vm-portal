@@ -80,7 +80,7 @@ def test_token_reads_own_privileges(pve_factory):
 
 def test_token_holds_only_listed_privileges(pve_factory):
     held = run(lambda pve: pve.token_privileges(), pve_factory)
-    assert held <= MATRIX.privileges_for_mode(2)
+    assert held <= MATRIX.privileges_for_mode(3)
 
 
 def test_create_and_delete_with_portal_profile(env, pve_factory, iso_volid):
