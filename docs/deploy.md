@@ -6,15 +6,17 @@
 
 `.env.example` を `.env` にコピーし、PVE の接続先と SSH 鍵を設定します。
 
-PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のステップ1と同じです。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。
+PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のとおりで、提供する最高モードに合わせます。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。
 
 ```sh
-pveum role add VmPortalStep1 --privs "VM.Audit,VM.Console,VM.PowerMgmt"
+pveum role add VmPortal --privs "VM.Audit,VM.Console,VM.PowerMgmt"
 pveum user add vm-portal@pve
-pveum acl modify / --users vm-portal@pve --roles VmPortalStep1 --propagate 1
+pveum acl modify / --users vm-portal@pve --roles VmPortal --propagate 1
 pveum user token add vm-portal@pve portal-vm --privsep 1 --expire 0
-pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortalStep1 --propagate 1
+pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propagate 1
 ```
+
+モード 2 以上を提供する場合は、`.env` に `PORTAL_VM_NODES` と `PORTAL_VM_STORAGE` も設定します。
 
 ## VM の作成
 
@@ -45,6 +47,37 @@ sudo vm-portal-admin vm-assign VMのID --tenant テナント名
 - `vm-assign` は PVE から VM の UUID を読み、一緒に登録します。VM を作り直したら、`vm-unassign` してから登録し直します。
 - タグ `vm-portal-infra` の付いた VM は割り当てられません。
 - 対象がないコマンドは、エラーで終了します。
+
+## モードの切り替え
+
+モードはテナントごとの提供形態です（[要件](requirements.md#モード)）。新しいテナントはモード 1 です。
+
+```sh
+sudo vm-portal-admin tenant-mode 2 --tenant テナント名
+sudo vm-portal-admin tenant-mode 1 --all
+sudo vm-portal-admin tenant-list
+```
+
+モードを上げるときに PVE トークンの権限が足りなければ、変更を拒否します。必要な権限を確認して、PVE のロールへ設定してから実行し直します。
+
+```sh
+sudo vm-portal-admin token-privileges 2
+pveum role modify VmPortal --privs 上の出力
+```
+
+モードを下げると、ポータルの動作は次の要求から変わります。PVE トークンに余分な権限が残る場合は CLI が知らせるので、最高モードに合わせて絞ります。
+
+## VM の作成の準備（モード 2 以上）
+
+```sh
+sudo vm-portal-admin tenant-range テナント名 10000 10099
+sudo vm-portal-admin tenant-quota テナント名 --vms 5 --memory-mb 16384 --disk-gb 200
+sudo vm-portal-admin iso-add debian-13 --name "Debian 13" --volid ストレージ:iso/ファイル名.iso
+sudo vm-portal-admin network-add vlan100 --name "業務 LAN" --bridge vmbr0 --tag 100
+sudo vm-portal-admin network-allow vlan100 --tenant テナント名
+```
+
+クォータの既定は 0 で、設定するまで VM を作成できません。
 
 ## テスト
 

@@ -1,8 +1,9 @@
-"""管理者用 CLI。テナント、利用者、VM の所有権を登録する。"""
+"""管理者用 CLI。テナント、モード、利用者、VM の所有権、カタログを登録する。"""
 import argparse
 import asyncio
 import getpass
 import os
+import re
 import sqlite3
 import sys
 
@@ -10,10 +11,13 @@ from . import auth
 from .config import REPO_ROOT, Settings
 from .db import Database
 from .matrix import load_matrix
-from .pve import PveClient, VmNotFound, vm_identity
+from .pve import PveClient, PveError, VmNotFound, vm_disk_gb, vm_identity
 
 # 基盤用の VM に付けるタグ。テナントへ割り当てない
 INFRA_TAG = "vm-portal-infra"
+ISO_VOLID = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso$")
+CATALOG_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+BRIDGE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,14}$")
 
 
 def _read_password(from_stdin):
@@ -33,19 +37,53 @@ def _parser():
     parser = argparse.ArgumentParser(prog="python -m vm_portal.admin")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("tenant-add").add_argument("name")
+    commands.add_parser("tenant-delete").add_argument("name")
+    commands.add_parser("tenant-list")
+    mode = commands.add_parser("tenant-mode")
+    mode.add_argument("mode", type=int)
+    target = mode.add_mutually_exclusive_group(required=True)
+    target.add_argument("--tenant")
+    target.add_argument("--all", action="store_true")
+    range_ = commands.add_parser("tenant-range")
+    range_.add_argument("name")
+    range_.add_argument("vmid_min", type=int)
+    range_.add_argument("vmid_max", type=int)
+    quota = commands.add_parser("tenant-quota")
+    quota.add_argument("name")
+    quota.add_argument("--vms", type=int, required=True)
+    quota.add_argument("--memory-mb", type=int, required=True)
+    quota.add_argument("--disk-gb", type=int, required=True)
+    commands.add_parser("token-privileges").add_argument("mode", type=int)
     user = commands.add_parser("user-add")
     user.add_argument("username")
     user.add_argument("--tenant", required=True)
     user.add_argument("--role", action="append", default=[])
     user.add_argument("--password-stdin", action="store_true")
+    roles = commands.add_parser("user-roles")
+    roles.add_argument("username")
+    roles.add_argument("--role", action="append", default=[])
     commands.add_parser("user-disable").add_argument("username")
     commands.add_parser("user-enable").add_argument("username")
     commands.add_parser("user-delete").add_argument("username")
-    commands.add_parser("tenant-delete").add_argument("name")
     assign = commands.add_parser("vm-assign")
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
+    iso = commands.add_parser("iso-add")
+    iso.add_argument("iso_id")
+    iso.add_argument("--name", required=True)
+    iso.add_argument("--volid", required=True)
+    commands.add_parser("iso-delete").add_argument("iso_id")
+    network = commands.add_parser("network-add")
+    network.add_argument("network_id")
+    network.add_argument("--name", required=True)
+    network.add_argument("--bridge", required=True)
+    network.add_argument("--tag", type=int)
+    commands.add_parser("network-delete").add_argument("network_id")
+    for command in ("network-allow", "network-deny"):
+        access = commands.add_parser(command)
+        access.add_argument("network_id")
+        access.add_argument("--tenant", required=True)
     return parser
 
 
@@ -55,9 +93,10 @@ def _require_change(changed, target):
         raise SystemExit(f"対象がありません: {target}")
 
 
-def _vm_uuid(vmid, read_config):
+def _assign_values(vmid, pve):
+    """(固有値, メモリ, ディスク) を返す。クォータには割り当てた VM も数える。"""
     try:
-        config = read_config(vmid)
+        config = pve.config(vmid)
     except VmNotFound:
         raise SystemExit(f"VM がありません: {vmid}") from None
     if INFRA_TAG in str(config.get("tags", "")).split(";"):
@@ -65,66 +104,169 @@ def _vm_uuid(vmid, read_config):
     identity = vm_identity(config)
     if identity is None:
         raise SystemExit(f"VM の固有値（smbios1 の uuid）がありません: {vmid}")
-    return identity
+    return identity, int(config.get("memory", 0)), vm_disk_gb(config)
 
 
-def _apply(args, db, matrix, read_config):
-    """コマンドを実行し、監査ログの (対象, テナント) を返す。"""
+def _check_roles(matrix, roles):
+    unknown = set(roles) - set(matrix.roles)
+    if unknown:
+        raise SystemExit(f"未定義のロールです: {sorted(unknown)}")
+
+
+def _set_mode(args, db, matrix, pve):
+    if args.mode not in matrix.approved_steps:
+        raise SystemExit(f"モード {args.mode} は権限マトリクスで承認されていません")
+    # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
+    held = pve.privileges()
+    missing = matrix.privileges_for_mode(args.mode) - held
+    if missing:
+        raise SystemExit(
+            f"PVE トークンの権限が足りません: {sorted(missing)}。"
+            f"先に token-privileges {args.mode} の内容を PVE のロールへ設定してください"
+        )
+    if args.all:
+        db.set_all_tenant_modes(args.mode)
+    else:
+        _require_change(db.set_tenant_mode(args.tenant, args.mode), args.tenant)
+    # 引き下げは直ちに有効にする。PVE 側の権限は最も高いモードに合わせて管理者が絞る
+    highest = max((tenant["mode"] for tenant in db.tenants()), default=1)
+    excess = held - matrix.privileges_for_mode(highest)
+    if excess:
+        print(
+            f"注意: PVE トークンに、現在の最高モード {highest} では不要な権限があります: {sorted(excess)}。"
+            f"token-privileges {highest} の内容に絞ってください"
+        )
+    return "all" if args.all else args.tenant, None if args.all else args.tenant, f"mode={args.mode}"
+
+
+def _apply(args, db, matrix, pve):
+    """コマンドを実行し、監査ログの (対象, テナント, 結果) を返す。記録しないコマンドは None を返す。"""
     match args.command:
         case "tenant-add":
             db.add_tenant(args.name)
-            return args.name, args.name
+            return args.name, args.name, "ok"
+        case "tenant-delete":
+            _require_change(db.delete_tenant(args.name), args.name)
+            return args.name, args.name, "ok"
+        case "tenant-list":
+            for tenant in db.tenants():
+                print(
+                    f"{tenant['name']} mode={tenant['mode']} range={tenant['vmid_min']}-{tenant['vmid_max']} "
+                    f"quota=vms:{tenant['quota_vms']},memory_mb:{tenant['quota_memory_mb']},disk_gb:{tenant['quota_disk_gb']}"
+                )
+            return None
+        case "tenant-mode":
+            return _set_mode(args, db, matrix, pve)
+        case "tenant-range":
+            if not 100 <= args.vmid_min <= args.vmid_max <= 999_999_999:
+                raise SystemExit("VM ID の範囲が正しくありません")
+            if db.range_overlaps(args.name, args.vmid_min, args.vmid_max):
+                raise SystemExit("他のテナントの範囲と重なっています")
+            _require_change(db.set_tenant_range(args.name, args.vmid_min, args.vmid_max), args.name)
+            return args.name, args.name, f"range={args.vmid_min}-{args.vmid_max}"
+        case "tenant-quota":
+            if min(args.vms, args.memory_mb, args.disk_gb) < 0:
+                raise SystemExit("クォータは 0 以上にしてください")
+            _require_change(db.set_tenant_quota(args.name, args.vms, args.memory_mb, args.disk_gb), args.name)
+            return args.name, args.name, f"vms={args.vms},memory_mb={args.memory_mb},disk_gb={args.disk_gb}"
+        case "token-privileges":
+            print(",".join(sorted(matrix.privileges_for_mode(args.mode))))
+            return None
         case "user-add":
-            unknown = set(args.role) - set(matrix.roles)
-            if unknown:
-                raise SystemExit(f"未定義のロールです: {sorted(unknown)}")
+            _check_roles(matrix, args.role)
             tenant_id = _tenant_id(db, args.tenant)
             password = _read_password(args.password_stdin)
             if len(password) < 12:
                 raise SystemExit("パスワードは12文字以上にしてください")
             db.add_user(args.username, auth.hash_password(password), tenant_id, args.role)
-            return args.username, args.tenant
+            return args.username, args.tenant, "ok"
+        case "user-roles":
+            _check_roles(matrix, args.role)
+            _require_change(db.set_user_roles(args.username, args.role), args.username)
+            return args.username, None, f"roles={','.join(sorted(args.role))}"
         case "user-disable" | "user-enable":
             _require_change(db.set_user_enabled(args.username, args.command == "user-enable"), args.username)
-            return args.username, None
+            return args.username, None, "ok"
         case "user-delete":
             _require_change(db.delete_user(args.username), args.username)
-            return args.username, None
-        case "tenant-delete":
-            _require_change(db.delete_tenant(args.name), args.name)
-            return args.name, args.name
+            return args.username, None, "ok"
         case "vm-assign":
             tenant_id = _tenant_id(db, args.tenant)
-            db.assign_vm(args.vmid, tenant_id, _vm_uuid(args.vmid, read_config))
-            return f"vm:{args.vmid}", args.tenant
+            identity, memory_mb, disk_gb = _assign_values(args.vmid, pve)
+            db.assign_vm(args.vmid, tenant_id, identity, memory_mb, disk_gb)
+            return f"vm:{args.vmid}", args.tenant, "ok"
         case "vm-unassign":
             _require_change(db.unassign_vm(args.vmid), args.vmid)
-            return f"vm:{args.vmid}", None
+            return f"vm:{args.vmid}", None, "ok"
+        case "iso-add":
+            if not ISO_VOLID.match(args.volid) or not CATALOG_ID.match(args.iso_id):
+                raise SystemExit("ISO の ID か volid の形式が正しくありません")
+            if not pve.iso_exists(args.volid):
+                raise SystemExit(f"ストレージに ISO がありません: {args.volid}")
+            db.add_iso(args.iso_id, args.name, args.volid)
+            return f"iso:{args.iso_id}", None, "ok"
+        case "iso-delete":
+            _require_change(db.delete_iso(args.iso_id), args.iso_id)
+            return f"iso:{args.iso_id}", None, "ok"
+        case "network-add":
+            if not CATALOG_ID.match(args.network_id) or not BRIDGE.match(args.bridge):
+                raise SystemExit("ネットワークの ID かブリッジの形式が正しくありません")
+            if args.tag is not None and not 1 <= args.tag <= 4094:
+                raise SystemExit("VLAN タグは 1 から 4094 にしてください")
+            db.add_network(args.network_id, args.name, args.bridge, args.tag)
+            return f"network:{args.network_id}", None, "ok"
+        case "network-delete":
+            _require_change(db.delete_network(args.network_id), args.network_id)
+            return f"network:{args.network_id}", None, "ok"
+        case "network-allow":
+            db.allow_network(_tenant_id(db, args.tenant), args.network_id)
+            return f"network:{args.network_id}", args.tenant, "ok"
+        case "network-deny":
+            _require_change(db.deny_network(_tenant_id(db, args.tenant), args.network_id), args.network_id)
+            return f"network:{args.network_id}", args.tenant, "ok"
 
 
-def run(argv, db, matrix, read_config):
+def run(argv, db, matrix, pve):
     args = _parser().parse_args(argv)
     try:
-        target, tenant = _apply(args, db, matrix, read_config)
+        recorded = _apply(args, db, matrix, pve)
     except sqlite3.IntegrityError as error:
         raise SystemExit(f"実行できません（重複、または関連するデータが残っています）: {error}") from None
+    if recorded is None:
+        return
+    target, tenant, result = recorded
     actor = f"cli:{os.environ.get('PORTAL_ADMIN_ACTOR', 'unknown')}"
-    db.audit(actor, args.command, "ok", tenant=tenant, target=target)
+    db.audit(actor, args.command, result, tenant=tenant, target=target)
 
 
-def _read_config_from_pve(vmid):
-    settings = Settings.from_env()
+class PveAccess:
+    """CLI から PVE へ問い合わせる窓口。必要になったときだけ設定を読む。"""
 
-    async def read():
-        client = PveClient(
-            settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
-        )
+    def _call(self, make_call):
+        settings = Settings.from_env()
+
+        async def call():
+            client = PveClient(
+                settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
+            )
+            try:
+                return await make_call(client, settings)
+            finally:
+                await client.aclose()
+
         try:
-            return await client.vm_config(vmid)
-        finally:
-            await client.aclose()
+            return asyncio.run(call())
+        except PveError as error:
+            raise SystemExit(f"PVE に問い合わせできません: {error}") from None
 
-    return asyncio.run(read())
+    def config(self, vmid):
+        return self._call(lambda client, _settings: client.vm_config(vmid))
+
+    def privileges(self):
+        return self._call(lambda client, _settings: client.token_privileges())
+
+    def iso_exists(self, volid):
+        return self._call(lambda client, settings: client.iso_exists(settings.vm_nodes[0], volid))
 
 
 def main():
@@ -132,7 +274,7 @@ def main():
     if not db_path:
         raise SystemExit("環境変数 PORTAL_DB がありません")
     matrix_file = os.environ.get("PORTAL_MATRIX_FILE") or REPO_ROOT / "docs" / "permission-matrix.yaml"
-    run(sys.argv[1:], Database(db_path), load_matrix(matrix_file), _read_config_from_pve)
+    run(sys.argv[1:], Database(db_path), load_matrix(matrix_file), PveAccess())
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 version: 1
 status:
   step1: approved
-  step2: proposal
+  step2: approved
   step3: proposal
 pve_minimum: "9.2"
 schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
@@ -44,7 +44,6 @@ pve_tokens:
       2:
         - VM.Allocate
         - VM.Config.Disk
-        - VM.Config.CDROM
         - VM.Config.CPU
         - VM.Config.Memory
         - VM.Config.Network
@@ -60,6 +59,19 @@ pve_tokens:
     privileges_by_step:
       3: [Sys.Audit, Sys.Console]
     note: Sys.Console はノードのコンソール API にも使う権限のため、HA 操作の経路だけで読み込む。
+
+# モードはテナントごとの提供形態。有効な capability は「ロール、モード以下のステップ、承認済みのステップ」の積とする。
+# モードの変更は管理者用 CLI だけで行い、利用者の経路を持たない。
+# ポータルが内部で使う API。利用者へは何も返さない。
+portal_internal:
+  token.permissions:
+    requirements: [REQ-009]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/access/permissions", params: {path: /}}
+    pve_privileges: []
+    evidence: contract-test
+    note: トークン自身の権限を読み、モードに必要な権限があるかを確認する。
 
 capabilities:
   vm.list:
@@ -119,16 +131,18 @@ capabilities:
     token: portal-vm
     api:
       - {method: POST, path: "/nodes/{node}/qemu"}
-    pve_privileges: [VM.Allocate, Datastore.AllocateSpace, SDN.Use]
-    pve_privileges_to_confirm:
+    pve_privileges:
+      - VM.Allocate
       - VM.Config.Disk
-      - VM.Config.CDROM
       - VM.Config.CPU
       - VM.Config.Memory
       - VM.Config.Network
       - VM.Config.HWType
       - VM.Config.Options
+      - Datastore.AllocateSpace
+      - SDN.Use
     evidence: contract-test
+    note: PVE 9.2.25 で 1 権限ずつ外して確認した最小の組。VM.Config.CDROM は不要だった。作成の完了は vm.status の config で確認し、UUID を所有権に結び付ける。
     user_input: [vmid, name, iso_id, disks, memory_mb, network_id]
     set_by_portal: [node, storage, bridge, tag, cores, cpu, machine, ostype, scsihw, nic_model, boot]
     deny_params: [args, hookscript, "hostpci[n]", "usb[n]", "serial[n]", "parallel[n]", efidisk0, tpmstate0, cicustom, archive, pool, start]
@@ -137,10 +151,11 @@ capabilities:
     requirements: [REQ-209]
     token: portal-vm
     api:
-      - {method: DELETE, path: "/nodes/{node}/qemu/{vmid}"}
+      - {method: DELETE, path: "/nodes/{node}/qemu/{vmid}", params: {purge: 1, destroy-unreferenced-disks: 0}}
     pve_privileges: [VM.Allocate]
-    evidence: schema
+    evidence: contract-test
     deny_params: [skiplock]
+    note: ポータルが作成した停止中の VM だけを対象にする。管理者が割り当てた VM は削除させない。
   catalog.iso:
     step: 2
     requirements: [REQ-203]

@@ -1,6 +1,13 @@
 const $ = (id) => document.getElementById(id);
 
-const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明" };
+const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中" };
+const CREATE_ERRORS = {
+  vmid_out_of_range: "この VM ID は利用できません。割り当てられた範囲を確認してください。",
+  vmid_in_use: "この VM ID はすでに使われています。",
+  quota_exceeded: "利用できる上限を超えています。",
+  invalid_request: "入力内容を確認してください。",
+  not_configured: "作成の設定が完了していません。管理者に連絡してください。",
+};
 const POWER_ACTIONS = [
   { action: "start", label: "起動", when: ["stopped", "paused"] },
   { action: "shutdown", label: "シャットダウン", when: ["running"] },
@@ -10,6 +17,7 @@ const POWER_ACTIONS = [
 ];
 
 let capabilities = [];
+let refreshTimer = null;
 
 async function api(path, options = {}) {
   const init = { method: options.method || "GET", headers: {} };
@@ -47,6 +55,32 @@ function actionButton(vm, spec) {
   return button;
 }
 
+function deleteButton(vm) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "削除";
+  button.className = "danger";
+  button.disabled = vm.status !== "stopped";
+  button.addEventListener("click", async () => {
+    if (!confirm(`${vm.name || vm.vmid}: 仮想マシンとディスクを削除します。元に戻せません。`)) return;
+    const response = await api(`/api/vms/${vm.vmid}`, { method: "DELETE" });
+    if (response.status === 401) return showLogin();
+    const messages = { 403: "この仮想マシンは削除できません。", 409: "停止してから削除してください。" };
+    showMessage(response.ok ? `${vm.vmid}: 削除を受け付けました。` : `${vm.vmid}: ${messages[response.status] || "削除に失敗しました。"}`);
+    loadVms();
+  });
+  return button;
+}
+
+function fillSelect(select, items) {
+  select.replaceChildren(...items.map((item) => {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = item.name;
+    return option;
+  }));
+}
+
 function vmRow(vm) {
   const row = document.createElement("tr");
   row.dataset.vmid = vm.vmid;
@@ -62,6 +96,10 @@ function vmRow(vm) {
 
   const actions = document.createElement("div");
   actions.className = "actions";
+  if (vm.status === "creating" || vm.status === "deleting") {
+    row.insertCell().append(actions);
+    return row;
+  }
   if (capabilities.includes("vm.power")) {
     POWER_ACTIONS.forEach((spec) => actions.append(actionButton(vm, spec)));
   }
@@ -72,6 +110,7 @@ function vmRow(vm) {
     link.addEventListener("click", () => window.open(`/console.html?vmid=${vm.vmid}`, `console-${vm.vmid}`));
     actions.append(link);
   }
+  if (capabilities.includes("vm.delete")) actions.append(deleteButton(vm));
   row.insertCell().append(actions);
   return row;
 }
@@ -84,6 +123,11 @@ async function loadVms() {
   $("vm-rows").replaceChildren(...vms.map(vmRow));
   $("vm-table").hidden = vms.length === 0;
   $("empty").hidden = vms.length !== 0;
+  // 作成中、削除中の VM があれば、完了まで一覧を更新する
+  clearTimeout(refreshTimer);
+  if (vms.some((vm) => vm.status === "creating" || vm.status === "deleting")) {
+    refreshTimer = setTimeout(loadVms, 3000);
+  }
 }
 
 async function showPortal(me) {
@@ -92,6 +136,7 @@ async function showPortal(me) {
   $("login").hidden = true;
   $("account").hidden = false;
   $("vms").hidden = false;
+  $("create").hidden = !capabilities.includes("vm.create");
   showMessage("");
   await loadVms();
 }
@@ -121,6 +166,40 @@ $("login").addEventListener("submit", async (event) => {
 $("logout").addEventListener("click", async () => {
   await api("/api/logout", { method: "POST" });
   showLogin();
+});
+
+$("create").addEventListener("click", async () => {
+  $("create-error").hidden = true;
+  const [isos, networks] = await Promise.all([api("/api/catalog/isos"), api("/api/catalog/networks")]);
+  if (!isos.ok || !networks.ok) return showMessage("作成に必要な情報を取得できませんでした。");
+  fillSelect($("vm-iso"), await isos.json());
+  fillSelect($("vm-network"), await networks.json());
+  $("create-dialog").showModal();
+});
+
+$("create-cancel").addEventListener("click", () => $("create-dialog").close());
+
+$("create-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const body = {
+    vmid: Number($("vm-id").value),
+    name: $("vm-name").value,
+    iso_id: $("vm-iso").value,
+    disks: $("vm-disks").value.split(",").map((size) => ({ size_gb: Number(size) })),
+    memory_mb: Number($("vm-memory").value),
+    network_id: $("vm-network").value,
+  };
+  const response = await api("/api/vms", { method: "POST", body });
+  if (response.status === 401) return showLogin();
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    $("create-error").textContent = CREATE_ERRORS[error.error] || "作成に失敗しました。";
+    $("create-error").hidden = false;
+    return;
+  }
+  $("create-dialog").close();
+  showMessage(`${body.vmid}: 作成を受け付けました。`);
+  loadVms();
 });
 
 $("refresh").addEventListener("click", () => {

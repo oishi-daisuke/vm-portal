@@ -29,7 +29,10 @@
     <section id="vms" hidden>
       <div class="section-head">
         <h2>仮想マシン</h2>
-        <button id="refresh" type="button" class="quiet">更新</button>
+        <div class="actions">
+          <button id="create" type="button" class="primary-small" hidden>仮想マシンを作成</button>
+          <button id="refresh" type="button" class="quiet">更新</button>
+        </div>
       </div>
       <p id="message" class="message" role="status" hidden></p>
       <p id="empty" hidden>利用できる仮想マシンはありません。</p>
@@ -43,6 +46,29 @@
       </div>
     </section>
   </main>
+
+  <dialog id="create-dialog">
+    <form id="create-form" class="card" method="dialog">
+      <h2>仮想マシンの作成</h2>
+      <label for="vm-id">VM ID</label>
+      <input id="vm-id" type="number" required min="100">
+      <label for="vm-name">名前</label>
+      <input id="vm-name" required maxlength="63" pattern="[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?" title="半角英数字とハイフン。先頭と末尾は英数字">
+      <label for="vm-iso">ISO イメージ</label>
+      <select id="vm-iso" required></select>
+      <label for="vm-disks">ディスク（GB、複数はカンマ区切り）</label>
+      <input id="vm-disks" required value="32" pattern="\d+(\s*,\s*\d+){0,3}" title="例: 32 または 32,100">
+      <label for="vm-memory">メモリ（MB）</label>
+      <input id="vm-memory" type="number" required min="256" step="256" value="2048">
+      <label for="vm-network">ネットワーク</label>
+      <select id="vm-network" required></select>
+      <p id="create-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="create-cancel" type="button">キャンセル</button>
+        <button id="create-submit" type="submit" class="primary-small">作成</button>
+      </div>
+    </form>
+  </dialog>
 
   <script type="module" src="/app.js"></script>
 </body>

@@ -25,6 +25,17 @@ def vm_identity(config):
     return match.group(1).lower() if match else None
 
 
+def vm_disk_gb(config):
+    """VM の設定からディスク容量の合計を求める。CD-ROM は数えない。"""
+    total = 0
+    for key, value in config.items():
+        if re.fullmatch(r"(scsi|virtio|sata|ide)\d+", key) and "media=cdrom" not in str(value):
+            match = re.search(r"(?:^|,)size=(\d+)([GT]?)", str(value))
+            if match:
+                total += int(match.group(1)) * (1024 if match.group(2) == "T" else 1)
+    return total
+
+
 def _version_tuple(version):
     try:
         return tuple(int(part) for part in str(version).split(".")[:2])
@@ -75,6 +86,30 @@ class PveClient:
             resource for resource in resources
             if resource.get("type") == "qemu" and not resource.get("template")
         ]
+
+    async def all_vmids(self):
+        """種類を問わず、クラスタで使われている VM ID を返す。"""
+        resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
+        return {resource.get("vmid") for resource in resources}
+
+    async def token_privileges(self):
+        """トークン自身が / に持つ権限を返す。"""
+        permissions = await self._request("GET", "/access/permissions", params={"path": "/"})
+        return frozenset(permissions.get("/", {}))
+
+    async def iso_exists(self, node, volid):
+        storage = volid.split(":", 1)[0]
+        content = await self._request("GET", f"/nodes/{node}/storage/{storage}/content", params={"content": "iso"})
+        return any(item.get("volid") == volid for item in content)
+
+    async def create_vm(self, node, params):
+        await self._request("POST", f"/nodes/{node}/qemu", data=params)
+
+    async def delete_vm(self, vmid):
+        node = await self._node_of(vmid)
+        await self._request(
+            "DELETE", f"/nodes/{node}/qemu/{vmid}", params={"purge": 1, "destroy-unreferenced-disks": 0},
+        )
 
     async def _node_of(self, vmid):
         for vm in await self.list_vms():

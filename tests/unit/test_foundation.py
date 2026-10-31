@@ -9,8 +9,10 @@ from tests.fakes import ORIGIN, FakePve, fake_uuid, settings_for
 from vm_portal import admin, auth
 from vm_portal.app import COOKIE, create_app
 from vm_portal.config import REPO_ROOT, ConfigError, Settings
+from vm_portal.db import Database
 from vm_portal.matrix import MatrixError, load_matrix
-from vm_portal.pve import VmNotFound, supports, vm_identity
+from vm_portal.profile import choose_node
+from vm_portal.pve import VmNotFound, supports, vm_disk_gb, vm_identity
 
 MATRIX = REPO_ROOT / "docs" / "permission-matrix.yaml"
 
@@ -30,16 +32,26 @@ def test_password_hash_verifies_and_is_salted():
 
 
 # マトリクス
-def test_repository_matrix_enables_only_step1_capabilities():
+def test_repository_matrix_enables_approved_steps_only():
     matrix = load_matrix(MATRIX)
-    expected = {"vm.list", "vm.status", "vm.power", "vm.console"}
-    assert matrix.capabilities_for(["step1-operator"]) == expected
-    # ステップ2と3は未承認のため、上位のロールでも有効にならない
-    assert matrix.capabilities_for(["step3-manager"]) == expected
+    step1 = {"vm.list", "vm.status", "vm.power", "vm.console"}
+    step2 = {"vm.create", "vm.delete", "catalog.iso", "catalog.network"}
+    assert matrix.capabilities_for(["step1-operator"], 3) == step1
+    assert matrix.capabilities_for(["step3-manager"], 1) == step1
+    # ステップ3は未承認のため、モード 3 でも有効にならない
+    assert matrix.capabilities_for(["step3-manager"], 3) == step1 | step2
+    assert matrix.approved_steps == {1, 2}
+
+
+def test_token_privileges_are_cumulative():
+    matrix = load_matrix(MATRIX)
+    assert matrix.privileges_for_mode(1) == {"VM.Audit", "VM.Console", "VM.PowerMgmt"}
+    assert {"VM.Allocate", "SDN.Use"} <= matrix.privileges_for_mode(2)
+    assert "VM.Config.CDROM" not in matrix.privileges_for_mode(2)
 
 
 def test_unknown_role_gets_nothing():
-    assert load_matrix(MATRIX).capabilities_for(["nope"]) == frozenset()
+    assert load_matrix(MATRIX).capabilities_for(["nope"], 3) == frozenset()
 
 
 def test_matrix_rejects_circular_roles(tmp_path):
@@ -182,57 +194,194 @@ def test_audit_log_is_append_only(db):
 
 
 # 管理者用 CLI
-def fake_config(vmid):
-    return {"smbios1": f"uuid={fake_uuid(vmid)}", "tags": "customer"}
+STEP2_PRIVILEGES = load_matrix(MATRIX).privileges_for_mode(2)
+
+
+class FakeAccess:
+    def __init__(self, privileges=STEP2_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None):
+        self.held = frozenset(privileges)
+        self.isos = isos
+        self.custom_config = config
+
+    def config(self, vmid):
+        if self.custom_config:
+            return self.custom_config(vmid)
+        return {"smbios1": f"uuid={fake_uuid(vmid)}", "tags": "customer", "memory": 2048, "scsi0": "nfs:vm,size=32G"}
+
+    def privileges(self):
+        return self.held
+
+    def iso_exists(self, volid):
+        return volid in self.isos
 
 
 def test_admin_cli_registers_and_audits(db, monkeypatch):
     matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
     monkeypatch.setenv("PORTAL_ADMIN_ACTOR", "operator1")
-    admin.run(["tenant-add", "tenant-c"], db, matrix, fake_config)
+    admin.run(["tenant-add", "tenant-c"], db, matrix, pve)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "a-long-enough-password")
-    admin.run(["user-add", "carol", "--tenant", "tenant-c", "--role", "step1-operator"], db, matrix, fake_config)
-    admin.run(["vm-assign", "9010", "--tenant", "tenant-c"], db, matrix, fake_config)
-    user = db.user_by_name("carol")
+    admin.run(["user-add", "dave", "--tenant", "tenant-c", "--role", "step1-operator"], db, matrix, pve)
+    admin.run(["vm-assign", "9010", "--tenant", "tenant-c"], db, matrix, pve)
+    user = db.user_by_name("dave")
     assert user.roles == {"step1-operator"}
-    assert db.owned_vm_uuid(user.tenant_id, 9010) == fake_uuid(9010)
+    assert user.tenant_mode == 1
+    row = db.owned_vm(user.tenant_id, 9010)
+    assert (row["vm_uuid"], row["memory_mb"], row["disk_gb"], row["origin"]) == (fake_uuid(9010), 2048, 32, "assigned")
     entry = db.audit_entries()[-1]
     assert (entry["action"], entry["actor"], entry["tenant"]) == ("vm-assign", "cli:operator1", "tenant-c")
-    admin.run(["vm-unassign", "9010"], db, matrix, fake_config)
+    admin.run(["vm-unassign", "9010"], db, matrix, pve)
     assert db.owned_vm_uuid(user.tenant_id, 9010) is None
+    admin.run(["user-roles", "dave", "--role", "step3-manager"], db, matrix, pve)
+    assert db.user_by_name("dave").roles == {"step3-manager"}
 
 
 def test_admin_cli_deletes_user_and_empty_tenant(db):
     matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
     # VM や利用者が残るテナントは削除できない
     with pytest.raises(SystemExit):
-        admin.run(["tenant-delete", "tenant-b"], db, matrix, fake_config)
-    admin.run(["user-delete", "bob"], db, matrix, fake_config)
-    admin.run(["vm-unassign", "9002"], db, matrix, fake_config)
-    admin.run(["tenant-delete", "tenant-b"], db, matrix, fake_config)
+        admin.run(["tenant-delete", "tenant-b"], db, matrix, pve)
+    admin.run(["user-delete", "bob"], db, matrix, pve)
+    admin.run(["vm-unassign", "9002"], db, matrix, pve)
+    admin.run(["tenant-delete", "tenant-b"], db, matrix, pve)
     assert db.user_by_name("bob") is None
     assert db.tenant_id("tenant-b") is None
+
+
+# モード
+def mode_of(db, name):
+    return next(t["mode"] for t in db.tenants() if t["name"] == name)
+
+
+def test_admin_cli_switches_mode_per_tenant_and_all(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    admin.run(["tenant-mode", "2", "--tenant", "tenant-a"], db, matrix, pve)
+    assert (mode_of(db, "tenant-a"), mode_of(db, "tenant-b")) == (2, 1)
+    entry = db.audit_entries()[-1]
+    assert (entry["action"], entry["target"], entry["result"]) == ("tenant-mode", "tenant-a", "mode=2")
+    admin.run(["tenant-mode", "2", "--all"], db, matrix, pve)
+    assert mode_of(db, "tenant-b") == 2
+    admin.run(["tenant-mode", "1", "--all"], db, matrix, pve)
+    assert (mode_of(db, "tenant-a"), mode_of(db, "tenant-b")) == (1, 1)
+
+
+def test_admin_cli_refuses_mode_without_token_privileges(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess(privileges=matrix.privileges_for_mode(1))
+    with pytest.raises(SystemExit, match="権限が足りません"):
+        admin.run(["tenant-mode", "2", "--tenant", "tenant-a"], db, matrix, pve)
+    assert mode_of(db, "tenant-a") == 1
+
+
+@pytest.mark.parametrize("mode", [0, 3, 4])
+def test_admin_cli_refuses_unapproved_mode(db, mode):
+    with pytest.raises(SystemExit):
+        admin.run(["tenant-mode", str(mode), "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())
+    assert mode_of(db, "tenant-a") == 1
+
+
+def test_admin_cli_warns_about_excess_privileges_after_lowering(db, capsys):
+    matrix = load_matrix(MATRIX)
+    admin.run(["tenant-mode", "1", "--tenant", "tenant-a"], db, matrix, FakeAccess())
+    assert "不要な権限" in capsys.readouterr().out
+
+
+def test_token_privileges_command_prints_mode_privileges(db, capsys):
+    admin.run(["token-privileges", "1"], db, load_matrix(MATRIX), FakeAccess())
+    assert capsys.readouterr().out.strip() == "VM.Audit,VM.Console,VM.PowerMgmt"
+
+
+# VM の作成の準備
+def test_admin_cli_manages_range_quota_and_catalog(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    admin.run(["tenant-range", "tenant-a", "9010", "9019"], db, matrix, pve)
+    admin.run(["tenant-quota", "tenant-a", "--vms", "2", "--memory-mb", "1024", "--disk-gb", "10"], db, matrix, pve)
+    admin.run(["iso-add", "debian", "--name", "Debian", "--volid", "nfs:iso/debian.iso"], db, matrix, pve)
+    admin.run(["network-add", "lan", "--name", "LAN", "--bridge", "vmbr0", "--tag", "100"], db, matrix, pve)
+    admin.run(["network-allow", "lan", "--tenant", "tenant-a"], db, matrix, pve)
+    tenant = next(t for t in db.tenants() if t["name"] == "tenant-a")
+    assert (tenant["vmid_min"], tenant["vmid_max"], tenant["quota_vms"]) == (9010, 9019, 2)
+    assert db.iso("debian")["volid"] == "nfs:iso/debian.iso"
+    assert db.tenant_network(tenant["id"], "lan")["tag"] == 100
+    admin.run(["network-deny", "lan", "--tenant", "tenant-a"], db, matrix, pve)
+    assert db.tenant_network(tenant["id"], "lan") is None
+    admin.run(["iso-delete", "debian"], db, matrix, pve)
+    admin.run(["network-delete", "lan"], db, matrix, pve)
+
+
+@pytest.mark.parametrize("command", [
+    ["tenant-range", "tenant-b", "9015", "9025"],
+    ["tenant-range", "tenant-b", "50", "60"],
+    ["tenant-range", "tenant-b", "9030", "9020"],
+    ["tenant-quota", "tenant-a", "--vms", "-1", "--memory-mb", "1", "--disk-gb", "1"],
+    ["iso-add", "debian", "--name", "x", "--volid", "nfs:iso/missing.iso"],
+    ["iso-add", "debian", "--name", "x", "--volid", "nfs:vm-100-disk-0.qcow2"],
+    ["iso-add", "BAD ID", "--name", "x", "--volid", "nfs:iso/debian.iso"],
+    ["network-add", "lan", "--name", "x", "--bridge", "vmbr0,firewall=0"],
+    ["network-add", "lan", "--name", "x", "--bridge", "vmbr0", "--tag", "5000"],
+])
+def test_admin_cli_rejects_invalid_settings(db, command):
+    matrix = load_matrix(MATRIX)
+    db.set_tenant_range("tenant-a", 9010, 9019)
+    with pytest.raises(SystemExit):
+        admin.run(command, db, matrix, FakeAccess())
+
+
+# v0.1.0 の DB からの移行
+def test_database_migrates_v1_schema(tmp_path):
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE tenants (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+        CREATE TABLE vm_ownership (vmid INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, vm_uuid TEXT NOT NULL);
+        INSERT INTO tenants (name) VALUES ('old');
+        INSERT INTO vm_ownership VALUES (9000, 1, 'uuid-1');
+    """)
+    conn.commit()
+    conn.close()
+    db = Database(str(path))
+    tenant = db.tenants()[0]
+    assert (tenant["mode"], tenant["quota_vms"], tenant["vmid_min"]) == (1, 0, None)
+    row = db.owned_vm(1, 9000)
+    assert (row["vm_uuid"], row["origin"], row["state"]) == ("uuid-1", "assigned", "ready")
+    Database(str(path))  # 2 回目も失敗しない
+
+
+def test_choose_node_prefers_least_allocated():
+    vms = [{"node": "a", "maxmem": 8}, {"node": "b", "maxmem": 2}, {"node": "c", "maxmem": 4}, {"node": "x", "maxmem": 1}]
+    assert choose_node(("a", "b", "c"), vms) == "b"
+    assert choose_node(("a", "b"), []) == "a"
+
+
+def test_vm_disk_gb_ignores_cdrom():
+    config = {"scsi0": "nfs:vm,size=32G", "scsi1": "nfs:vm2,iothread=1,size=1T", "ide2": "nfs:iso/x.iso,media=cdrom,size=350M", "net0": "virtio"}
+    assert vm_disk_gb(config) == 32 + 1024
 
 
 def test_admin_cli_rejects_unknown_role_and_short_password(db, monkeypatch):
     matrix = load_matrix(MATRIX)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "a-long-enough-password")
     with pytest.raises(SystemExit):
-        admin.run(["user-add", "x", "--tenant", "tenant-a", "--role", "root"], db, matrix, fake_config)
+        admin.run(["user-add", "x", "--tenant", "tenant-a", "--role", "root"], db, matrix, FakeAccess())
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "short")
     with pytest.raises(SystemExit):
-        admin.run(["user-add", "x", "--tenant", "tenant-a"], db, matrix, fake_config)
+        admin.run(["user-add", "x", "--tenant", "tenant-a"], db, matrix, FakeAccess())
     assert db.user_by_name("x") is None
 
 
 @pytest.mark.parametrize("command", [
     ["user-disable", "alicee"], ["user-enable", "alicee"], ["user-delete", "nobody"],
-    ["vm-unassign", "123456"], ["tenant-delete", "none"],
+    ["vm-unassign", "123456"], ["tenant-delete", "none"], ["tenant-mode", "2", "--tenant", "none"],
+    ["tenant-range", "none", "9000", "9001"], ["iso-delete", "none"], ["network-delete", "none"],
+    ["user-roles", "nobody", "--role", "step1-operator"],
 ])
 def test_admin_cli_fails_without_target(db, command):
     before = len(db.audit_entries())
     with pytest.raises(SystemExit):
-        admin.run(command, db, load_matrix(MATRIX), fake_config)
+        admin.run(command, db, load_matrix(MATRIX), FakeAccess())
     assert len(db.audit_entries()) == before
 
 
@@ -250,7 +399,7 @@ def test_admin_cli_refuses_infrastructure_vm_and_missing_vm(db):
 
     for read_config in (infra, missing, no_uuid):
         with pytest.raises(SystemExit):
-            admin.run(["vm-assign", "9010", "--tenant", "tenant-a"], db, matrix, read_config)
+            admin.run(["vm-assign", "9010", "--tenant", "tenant-a"], db, matrix, FakeAccess(config=read_config))
     assert db.owned_vm_uuid(db.tenant_id("tenant-a"), 9010) is None
 
 
