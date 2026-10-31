@@ -12,7 +12,7 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 STATIC = "src/vm_portal/static"
 # 同梱の記録がなくてもよい、このプロジェクト自身のファイル
 OWN_STATIC_FILES = {
-    "app.js", "console.html", "console.js", "desktop.html", "desktop.js", "index.html", "style.css",
+    "app.js", "console.html", "console.js", "desktop.html", "desktop.js", "index.html", "protection.js", "style.css",
 }
 
 
