@@ -189,9 +189,9 @@ async function loadVms() {
   $("vm-rows").replaceChildren(...vms.map(vmRow));
   $("vm-table").hidden = vms.length === 0;
   $("empty").hidden = vms.length !== 0;
-  // 作成中、削除中の VM があれば、完了まで一覧を更新する
+  // 作成中、削除中、状態が不明の VM があれば、確定するまで一覧を更新する
   clearTimeout(refreshTimer);
-  if (vms.some((vm) => vm.status === "creating" || vm.status === "deleting")) {
+  if (vms.some((vm) => ["creating", "deleting", "unknown"].includes(vm.status))) {
     refreshTimer = setTimeout(loadVms, 3000);
   }
 }

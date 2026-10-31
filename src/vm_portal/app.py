@@ -257,15 +257,27 @@ async def list_vms(request: Request):
     configs = await asyncio.gather(
         *(state.pve.vm_config(vm["vmid"], node=vm["node"]) for vm in vms), return_exceptions=True,
     )
-    for vm, config in zip(vms, configs):
+    verified = [
+        (vm, config) for vm, config in zip(vms, configs)
         # 設定を読めない VM と固有値が違う VM は見せない
-        if isinstance(config, PveError) or vm_identity(config) != owned[vm["vmid"]]["vm_uuid"]:
-            continue
+        if not isinstance(config, PveError) and vm_identity(config) == owned[vm["vmid"]]["vm_uuid"]
+    ]
+    statuses = await asyncio.gather(*(_current_status(state, vm) for vm, _config in verified))
+    for (vm, config), status in zip(verified, statuses):
         # /cluster/resources の name は VM ID の再利用直後に前の VM の名前になるため使わない
-        result.append({
-            "vmid": vm["vmid"], "name": str(config.get("name", "")), "status": _public_status(vm.get("status")),
-        })
+        result.append({"vmid": vm["vmid"], "name": str(config.get("name", "")), "status": status})
     return sorted(result, key=lambda vm: vm["vmid"])
+
+
+async def _current_status(state, vm):
+    """作成の直後は /cluster/resources に状態がないため、VM から読み直す。"""
+    status = _public_status(vm.get("status"))
+    if status != "unknown":
+        return status
+    try:
+        return _public_status((await state.pve.vm_status(vm["vmid"], node=vm["node"])).get("status"))
+    except (PveError, VmNotFound):
+        return "unknown"
 
 
 def _track(state, coroutine):

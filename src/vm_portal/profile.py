@@ -4,7 +4,8 @@ VM_NAME = r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$"
 MIN_MEMORY_MB = 256
 MAX_MEMORY_MB = 256 * 1024
 MAX_DISKS = 4
-MAX_DISK_GB = 4096
+# NFS の qcow2 は作成時に容量に比例して時間がかかり、PVE のストレージロックは約 60 秒で切れる
+MAX_DISK_GB = 512
 
 
 def choose_node(nodes, vms):

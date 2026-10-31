@@ -150,8 +150,8 @@ class PveClient:
         node = node or await self._node_of(vmid)
         return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/config")
 
-    async def vm_status(self, vmid):
-        node = await self._node_of(vmid)
+    async def vm_status(self, vmid, node=None):
+        node = node or await self._node_of(vmid)
         return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/status/current")
 
     async def power(self, vmid, action):

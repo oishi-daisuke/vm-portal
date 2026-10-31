@@ -5,7 +5,7 @@ import pytest
 from playwright.sync_api import expect
 
 from tests.live import E2E_PASSWORD as PASSWORD
-from tests.live import free_test_vmids, ssh
+from tests.live import destroy_test_vm, free_test_vmids, ssh, used_vmids
 
 pytestmark = pytest.mark.e2e
 
@@ -35,12 +35,24 @@ def step2(env):
     admin("network-add e2e-lan --name 'E2E LAN' --bridge vmbr0")
     admin(f"network-allow e2e-lan --tenant {TENANT}")
     yield {"first": first, "second": first + 1, "last": last, "outside": other_vmid, "admin": admin}
-    admin(f"user-delete {USER}")
-    admin(f"network-deny e2e-lan --tenant {TENANT}")
-    admin("network-delete e2e-lan")
-    admin("iso-delete e2e-iso")
-    admin(f"tenant-delete {TENANT}")
+    # テストが途中で失敗しても、後のテストのために片付ける
+    for vmid in range(first, last + 1):
+        if vmid in used_vmids(env):
+            destroy_test_vm(env, vmid)
+        attempt(lambda: admin(f"vm-unassign {vmid}"))
+    for command in (
+        f"user-delete {USER}", f"network-deny e2e-lan --tenant {TENANT}", "network-delete e2e-lan",
+        "iso-delete e2e-iso", f"tenant-delete {TENANT}",
+    ):
+        attempt(lambda: admin(command))
     ssh(env, pve, f"rm -f /mnt/pve/{storage}/template/iso/{ISO_FILE}")
+
+
+def attempt(call):
+    try:
+        call()
+    except RuntimeError:
+        pass  # 登録の前に失敗した項目は、片付ける対象がない
 
 
 def sign_in(page, origin):

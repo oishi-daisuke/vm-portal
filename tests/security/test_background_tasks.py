@@ -149,6 +149,14 @@ def test_single_blank_listing_does_not_release_vm(carol, db, fake_pve):
     assert tenant_row(db) is not None
 
 
+def test_status_missing_from_resources_is_read_from_vm(login, fake_pve):
+    # 作成直後の VM は /cluster/resources に状態がない
+    alice = login("alice")
+    original = fake_pve._resources
+    fake_pve._resources = lambda: [{k: v for k, v in vm.items() if k != "status"} for vm in original()]
+    assert alice.get("/api/vms").json()[0]["status"] == "stopped"
+
+
 def test_login_counter_recovers_after_database_error(app, db, monkeypatch):
     from fastapi.testclient import TestClient
 

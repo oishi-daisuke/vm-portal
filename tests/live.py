@@ -26,7 +26,7 @@ def ssh(env, target, command, stdin=None):
     key = os.path.expanduser(env["PVE_SSH_KEY"])
     result = subprocess.run(
         ["ssh", "-i", key, "-o", "BatchMode=yes", target, command],
-        capture_output=True, text=True, input=stdin,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", input=stdin,
     )
     if result.returncode != 0:
         raise RuntimeError(f"exit {result.returncode}: {result.stderr}")
@@ -52,7 +52,12 @@ def destroy_test_vm(env, vmid):
     """ディスクがないため、設定の削除だけで片付く。直前の電源操作のロックが残る間は再試行する。"""
     if not int(env["TEST_VMID_MIN"]) <= vmid <= int(env["TEST_VMID_MAX"]):
         raise ValueError(vmid)
+    node = ssh(env, env["PVE_SSH_TARGET"], (
+        "pvesh get /cluster/resources --type vm --output-format json | python3 -c "
+        f"\"import json,sys; print([v['node'] for v in json.load(sys.stdin) if v['vmid']=={vmid}][0])\""
+    )).strip()
     ssh(env, env["PVE_SSH_TARGET"], (
-        f"for i in 1 2 3 4 5 6; do qm stop {vmid} --skiplock 1 "
-        f"&& qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 0 && exit 0; sleep 10; done; exit 1"
+        f"for i in 1 2 3 4 5 6; do ssh -o BatchMode=yes {node} "
+        f"'qm stop {vmid} --skiplock 1 && qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 0' && exit 0; "
+        "sleep 10; done; exit 1"
     ))
