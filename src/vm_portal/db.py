@@ -107,6 +107,12 @@ class Database:
         finally:
             conn.close()
 
+    def delete_user(self, username):
+        self._execute("DELETE FROM users WHERE username = ?", (username,))
+
+    def delete_tenant(self, name):
+        self._execute("DELETE FROM tenants WHERE name = ?", (name,))
+
     def set_user_enabled(self, username, enabled):
         self._execute("UPDATE users SET enabled = ? WHERE username = ?", (int(enabled), username))
         if not enabled:

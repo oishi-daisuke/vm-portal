@@ -1,0 +1,54 @@
+"""検証環境へ接続するテストの共通処理。接続先は .env から読む。"""
+import os
+import re
+import subprocess
+
+from vm_portal.config import REPO_ROOT
+
+
+def load_env():
+    path = REPO_ROOT / ".env"
+    if not path.exists():
+        return {}
+    pairs = (
+        line.strip().split("=", 1)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if "=" in line and not line.startswith("#")
+    )
+    return {key: value for key, value in pairs}
+
+
+def ssh(env, target, command, stdin=None):
+    key = os.path.expanduser(env["PVE_SSH_KEY"])
+    result = subprocess.run(
+        ["ssh", "-i", key, "-o", "BatchMode=yes", target, command],
+        capture_output=True, text=True, input=stdin,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"exit {result.returncode}: {result.stderr}")
+    return result.stdout
+
+
+def used_vmids(env):
+    output = ssh(env, env["PVE_SSH_TARGET"], "pvesh get /cluster/resources --type vm --output-format json")
+    return {int(vmid) for vmid in re.findall(r'"vmid":(\d+)', output)}
+
+
+def free_test_vmids(env):
+    used = used_vmids(env)
+    return [i for i in range(int(env["TEST_VMID_MIN"]), int(env["TEST_VMID_MAX"]) + 1) if i not in used]
+
+
+def create_test_vm(env, vmid, name):
+    """ディスクのない VM を作って起動する。"""
+    ssh(env, env["PVE_SSH_TARGET"], f"qm create {vmid} --name {name} --memory 256 --ostype other --tags vm-portal-test && qm start {vmid}")
+
+
+def destroy_test_vm(env, vmid):
+    """ディスクがないため、設定の削除だけで片付く。直前の電源操作のロックが残る間は再試行する。"""
+    if not int(env["TEST_VMID_MIN"]) <= vmid <= int(env["TEST_VMID_MAX"]):
+        raise ValueError(vmid)
+    ssh(env, env["PVE_SSH_TARGET"], (
+        f"for i in 1 2 3 4 5 6; do qm stop {vmid} --skiplock 1 "
+        f"&& qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 0 && exit 0; sleep 10; done; exit 1"
+    ))

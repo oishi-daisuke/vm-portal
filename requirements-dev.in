@@ -3,3 +3,4 @@
 cyclonedx-bom
 pip-audit
 pytest
+playwright
