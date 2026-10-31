@@ -14,6 +14,9 @@ SECURITY_NONE = 1
 SECURITY_VNC = 2
 HANDSHAKE_SECONDS = 15
 MAX_PENDING_GRANTS = 5
+# QEMU は ServerInit に VM 名を入れる。ブラウザへは固定の名前を渡す
+CONSOLE_NAME = b"Console"
+MAX_SERVER_NAME = 64 * 1024
 
 
 class RfbError(Exception):
@@ -89,6 +92,16 @@ async def greet_browser(stream):
     await stream.write(struct.pack(">I", 0))
 
 
+async def forward_server_init(upstream, send_to_browser):
+    """ServerInit の VM 名だけを置き換えて渡す。画面の大きさとピクセル形式はそのまま。"""
+    screen = await upstream.read(20)
+    name_length = struct.unpack(">I", await upstream.read(4))[0]
+    if name_length > MAX_SERVER_NAME:
+        raise RfbError("ServerInit の名前が長すぎます")
+    await upstream.read(name_length)
+    await send_to_browser(screen + struct.pack(">I", len(CONSOLE_NAME)) + CONSOLE_NAME)
+
+
 @dataclass(frozen=True)
 class ConsoleGrant:
     session_hash: str
@@ -119,7 +132,7 @@ class ConsoleGrants:
         return grant
 
 
-async def relay(browser, upstream, max_seconds, still_allowed, recheck_seconds):
+async def relay(browser, upstream, before_browser, max_seconds, still_allowed, recheck_seconds):
     """双方向に中継する。上限時間の経過、切断、権限の喪失のいずれかで終わる。"""
 
     async def to_upstream():
@@ -127,6 +140,7 @@ async def relay(browser, upstream, max_seconds, still_allowed, recheck_seconds):
             await upstream.write(await browser.read_message())
 
     async def to_browser():
+        await before_browser()
         while True:
             await browser.write(await upstream.read_message())
 
@@ -146,16 +160,16 @@ async def relay(browser, upstream, max_seconds, still_allowed, recheck_seconds):
 
 
 class MessagePipe:
-    """中継用の窓口。ハンドシェイクの読み残しを先に渡す。"""
+    """中継用の窓口。読み残しがあれば先に渡す。"""
 
     def __init__(self, stream, receive, send):
-        self._pending = stream.take_buffered()
+        self._stream = stream
         self._receive = receive
         self.write = send
 
     async def read_message(self):
-        if self._pending:
-            data, self._pending = self._pending, b""
+        data = self._stream.take_buffered()
+        if data:
             return data
         message = await self._receive()
         return message.encode() if isinstance(message, str) else message

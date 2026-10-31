@@ -23,6 +23,7 @@ SSH=(ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 "${SSH[@]}" "$TARGET" "HOST='$HOST' bash -s" <<'REMOTE'
 set -euo pipefail
 timeout 400 cloud-init status --wait >/dev/null || true
+command -v nft >/dev/null || sudo apt-get install -y -qq nftables >/dev/null
 id vm-portal >/dev/null 2>&1 || sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin vm-portal
 sudo install -d -m 755 /opt/vm-portal /opt/vm-portal/releases
 sudo install -d -m 750 -o root -g vm-portal /etc/vm-portal

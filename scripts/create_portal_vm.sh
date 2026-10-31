@@ -44,7 +44,7 @@ users:
     ssh_authorized_keys:
       - $PUB
 package_update: true
-packages: [qemu-guest-agent, python3-venv, openssl, curl]
+packages: [qemu-guest-agent, python3-venv, openssl, curl, nftables]
 runcmd:
   - systemctl enable --now qemu-guest-agent
 EOF

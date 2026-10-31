@@ -10,7 +10,8 @@ def main():
     uvicorn.run(
         create_app(),
         host=os.environ.get("PORTAL_HOST", "0.0.0.0"),
-        port=int(os.environ.get("PORTAL_PORT", "8443")),
+        # deploy/vm-portal.nft の接続数の制限と同じポートに固定する
+        port=8443,
         ssl_certfile=os.environ["PORTAL_TLS_CERT"],
         ssl_keyfile=os.environ["PORTAL_TLS_KEY"],
         access_log=False,

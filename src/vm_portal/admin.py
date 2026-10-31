@@ -9,12 +9,11 @@ import sys
 
 from . import auth
 from .config import REPO_ROOT, Settings
-from .db import Database
+from .db import ASSIGNED, Database
 from .matrix import load_matrix
-from .pve import PveClient, PveError, VmNotFound, vm_disk_gb, vm_identity, vm_memory_mb
+from .pve import PveClient, PveError, VmNotFound, has_infra_tag, vm_disk_gb, vm_identity, vm_memory_mb
 
-# 基盤用の VM に付けるタグ。テナントへ割り当てない
-INFRA_TAG = "vm-portal-infra"
+READ_ONLY_COMMANDS = {"tenant-list", "token-privileges"}
 ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
 CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 BRIDGE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
@@ -69,6 +68,10 @@ def _parser():
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
+    desktop = commands.add_parser("desktop-bind")
+    desktop.add_argument("username")
+    desktop.add_argument("vmid", type=int)
+    commands.add_parser("desktop-unbind").add_argument("username")
     iso = commands.add_parser("iso-add")
     iso.add_argument("iso_id")
     iso.add_argument("--name", required=True)
@@ -99,7 +102,7 @@ def _assign_values(vmid, pve):
         config = pve.config(vmid)
     except VmNotFound:
         raise SystemExit(f"VM がありません: {vmid}") from None
-    if INFRA_TAG in re.split(r"[;,\s]+", str(config.get("tags", "")).lower()):
+    if has_infra_tag(config):
         raise SystemExit(f"基盤用の VM は割り当てられません: {vmid}")
     identity = vm_identity(config)
     if identity is None:
@@ -141,7 +144,7 @@ def _warn_excess_privileges(db, matrix, pve):
     # 引き下げは緊急の遮断にも使うため、PVE が不通でも失敗させない
     try:
         held = pve.privileges()
-    except SystemExit as error:
+    except (SystemExit, Exception) as error:
         print(f"注意: PVE トークンの権限を確認できませんでした: {error}")
         return
     highest = max((tenant["mode"] for tenant in db.tenants()), default=1)
@@ -178,7 +181,11 @@ def _apply(args, db, matrix, pve):
                 raise SystemExit("他のテナントの範囲と重なっています")
             # 範囲内の既存の VM は、作成の応答から存在が分かってしまう
             tenant_id = db.tenant_id(args.name)
-            owned = set(db.owned_vms(tenant_id)) if tenant_id else set()
+            # 紐付いた VM は同じテナントの他の利用者にも見せないため、範囲に含めない
+            owned = {
+                vmid for vmid, row in (db.owned_vms(tenant_id) if tenant_id else {}).items()
+                if row["desktop_user_id"] is None
+            }
             foreign = sorted(
                 vmid for vmid in pve.vmids() - owned if args.vmid_min <= vmid <= args.vmid_max
             )
@@ -214,12 +221,29 @@ def _apply(args, db, matrix, pve):
             return args.username, None, "ok"
         case "vm-assign":
             tenant_id = _tenant_id(db, args.tenant)
+            # 他のテナントの範囲に置くと、作成の応答から存在が分かってしまう
+            if db.range_overlaps(args.tenant, args.vmid, args.vmid):
+                raise SystemExit(f"他のテナントの VM ID の範囲にあります: {args.vmid}")
             identity, memory_mb, disk_gb = _assign_values(args.vmid, pve)
             db.assign_vm(args.vmid, tenant_id, identity, memory_mb, disk_gb)
             return f"vm:{args.vmid}", args.tenant, "ok"
         case "vm-unassign":
             _require_change(db.unassign_vm(args.vmid), args.vmid)
             return f"vm:{args.vmid}", None, "ok"
+        case "desktop-bind":
+            user = db.user_by_name(args.username)
+            _require_change(user, args.username)
+            row = db.owned_vm(user.tenant_id, args.vmid)
+            # 管理者が用意して割り当てた VM だけを紐付ける。利用者が削除できる VM は対象にしない
+            if row is None or row["origin"] != ASSIGNED:
+                raise SystemExit(f"利用者のテナントに割り当てた VM ではありません: {args.vmid}")
+            db.bind_desktop(user.id, args.vmid)
+            return f"vm:{args.vmid}", user.tenant, f"user={args.username}"
+        case "desktop-unbind":
+            user = db.user_by_name(args.username)
+            _require_change(user, args.username)
+            _require_change(db.unbind_desktop(user.id), args.username)
+            return args.username, user.tenant, "ok"
         case "iso-add":
             if not ISO_VOLID.fullmatch(args.volid) or not CATALOG_ID.fullmatch(args.iso_id):
                 raise SystemExit("ISO の ID か volid の形式が正しくありません")
@@ -250,14 +274,21 @@ def _apply(args, db, matrix, pve):
 
 def run(argv, db, matrix, pve):
     args = _parser().parse_args(argv)
-    try:
-        recorded = _apply(args, db, matrix, pve)
-    except sqlite3.IntegrityError as error:
-        raise SystemExit(f"実行できません（重複、または関連するデータが残っています）: {error}") from None
-    if recorded is None:
+    if args.command in READ_ONLY_COMMANDS:
+        _apply(args, db, matrix, pve)
         return
-    target, tenant, result = recorded
     actor = f"cli:{os.environ.get('PORTAL_ADMIN_ACTOR', 'unknown')}"
+    # 記録できなければ操作しない。パスワードは引数に含まれない
+    summary = " ".join(argv[1:])[:200]
+    db.audit(actor, args.command, "requested", target=summary)
+    try:
+        target, tenant, result = _apply(args, db, matrix, pve)
+    except sqlite3.IntegrityError as error:
+        db.audit(actor, args.command, "failed", target=summary)
+        raise SystemExit(f"実行できません（重複、または関連するデータが残っています）: {error}") from None
+    except (SystemExit, Exception):
+        db.audit(actor, args.command, "failed", target=summary)
+        raise
     db.audit(actor, args.command, result, tenant=tenant, target=target)
 
 

@@ -104,15 +104,21 @@ class LoginGuard:
 
     def succeeded(self, username, ip):
         self._failures.pop((username, ip), None)
+        # 成功は送信元の回数に数えない。同じ NAT の利用者が巻き込まれないようにする
+        if self._attempts.get(ip):
+            self._attempts[ip].pop()
 
 
 MUTATIONS_PER_MINUTE = 60
+READS_PER_MINUTE = 600
+RECORDED_DENIALS_PER_MINUTE = 60
 
 
 class ActionLimiter:
     """利用者ごとの変更操作の上限。1 利用者が PVE と監査ログへ与える負荷を抑える。"""
 
-    def __init__(self):
+    def __init__(self, limit=MUTATIONS_PER_MINUTE):
+        self._limit = limit
         self._times = {}
         self._lock = threading.Lock()
 
@@ -120,7 +126,7 @@ class ActionLimiter:
         now = time.time()
         with self._lock:
             times = [t for t in self._times.get(user_id, []) if now - t < 60]
-            allowed = len(times) < MUTATIONS_PER_MINUTE
+            allowed = len(times) < self._limit
             if allowed:
                 times.append(now)
             self._times[user_id] = times

@@ -28,13 +28,24 @@ from .console import (
     MessagePipe,
     RfbError,
     authenticate_upstream,
+    forward_server_init,
     greet_browser,
     relay,
 )
 from .db import ASSIGNED, CREATING, DELETING, READY, Database, User
 from .matrix import load_matrix
 from .profile import MAX_DISK_GB, MAX_DISKS, MAX_MEMORY_MB, MIN_MEMORY_MB, VM_NAME, choose_node, create_params
-from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports, task_succeeded, vm_identity
+from .pve import (
+    POWER_ACTIONS,
+    PveClient,
+    PveError,
+    VmNotFound,
+    created_by_task,
+    has_infra_tag,
+    supports,
+    task_succeeded,
+    vm_identity,
+)
 
 logger = logging.getLogger("vm_portal")
 
@@ -46,6 +57,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_BODY_BYTES = 16 * 1024
 ABSENT_CHECKS = 3
+DESKTOP_START_SECONDS = 60
 
 
 class ApiError(HTTPException):
@@ -110,18 +122,27 @@ def session_actor(state, cookies):
     return Actor(user, state.matrix.capabilities_for(user.roles, user.tenant_mode), session_hash)
 
 
+def _audit_denial(state, actor, action, result, target=None, source_ip=None):
+    """拒否の記録は 1 利用者あたりの上限まで。連打で監査ログを増やされないようにする。"""
+    if state.denial_limiter.allow(actor.user.id):
+        state.db.audit(
+            actor.user.username, action, result, tenant=actor.user.tenant, target=target, source_ip=source_ip,
+        )
+
+
 def _require(capability):
     def check(request: Request):
         actor = session_actor(request.app.state, request.cookies)
         if actor is None:
             raise ApiError(401, "unauthenticated")
+        state = request.app.state
         if capability != SESSION and capability not in actor.capabilities:
-            request.app.state.db.audit(
-                actor.user.username, capability, "denied",
-                tenant=actor.user.tenant, source_ip=client_ip(request),
+            _audit_denial(
+                state, actor, capability, "denied", source_ip=client_ip(request),
             )
             raise ApiError(403, "forbidden")
-        if capability != SESSION and request.method in MUTATING and not request.app.state.action_limiter.allow(actor.user.id):
+        limiter = state.action_limiter if request.method in MUTATING else state.read_limiter
+        if capability != SESSION and not limiter.allow(actor.user.id):
             raise ApiError(429, "too_many_requests")
         request.state.actor = actor
     return check
@@ -218,13 +239,17 @@ def me(request: Request):
     return body
 
 
+def _visible(row, actor):
+    """他の利用者に紐付いたデスクトップ VM は、同じテナントでも存在しないものとして扱う。"""
+    return row is not None and row["desktop_user_id"] in (None, actor.user.id)
+
+
 def _own_vm_or_404(request, vmid):
     """他テナントの VM と存在しない VM を区別させない。PVE へ問い合わせる前に確認する。"""
     actor = request.state.actor
-    if request.app.state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is None:
-        request.app.state.db.audit(
-            actor.user.username, "vm.access", "not_found", tenant=actor.user.tenant,
-            target=f"vm:{vmid}", source_ip=client_ip(request),
+    if not _visible(request.app.state.db.owned_vm(actor.user.tenant_id, vmid), actor):
+        _audit_denial(
+            request.app.state, actor, "vm.access", "not_found", target=f"vm:{vmid}", source_ip=client_ip(request),
         )
         raise ApiError(404, "not_found")
     return actor
@@ -245,7 +270,9 @@ async def _verify_identity(state, tenant_id, vmid):
 async def list_vms(request: Request):
     actor = request.state.actor
     state = request.app.state
-    owned = state.db.owned_vms(actor.user.tenant_id)
+    owned = {
+        vmid: row for vmid, row in state.db.owned_vms(actor.user.tenant_id).items() if _visible(row, actor)
+    }
     result = [
         {"vmid": vmid, "name": row["name"], "status": row["state"]}
         for vmid, row in owned.items() if row["state"] != READY
@@ -297,6 +324,9 @@ async def _finish_create(state, row, actor_name):
     def audit(result):
         state.db.audit(actor_name, "vm.create", result, tenant=row["tenant"], target=f"vm:{vmid}")
 
+    if not row["task_upid"]:
+        audit("unknown")
+        return
     start = time.time()
     while time.time() - start < state.settings.vm_task_seconds:
         try:
@@ -307,6 +337,14 @@ async def _finish_create(state, row, actor_name):
                     return
                 config = await state.pve.vm_config(vmid, node=row["node"])
                 if vm_identity(config) and not config.get("lock"):
+                    # タスクの成功の後に VM が入れ替わった場合に備え、自分が作った VM であることを確かめる
+                    if (
+                        config.get("name") != row["name"]
+                        or has_infra_tag(config)
+                        or not created_by_task(config, row["task_upid"])
+                    ):
+                        audit("foreign" if state.db.release(vmid, reservation) else "abandoned")
+                        return
                     finished = state.db.finish_create(vmid, reservation, vm_identity(config))
                     audit("ok" if finished else "abandoned")
                     return
@@ -346,6 +384,12 @@ async def _finish_delete(state, row, actor_name):
         except PveError:
             pass
         await asyncio.sleep(state.settings.vm_poll_seconds)
+    # 期限を過ぎても VM が残っていれば、利用者が使えるように戻す
+    try:
+        if vmid in await state.pve.all_vmids():
+            state.db.cancel_deleting(vmid, reservation)
+    except PveError:
+        pass
     audit("timeout")
 
 
@@ -542,11 +586,63 @@ async def vm_console(vmid: VmId, request: Request):
 
 
 def _console_allowed(state, actor, vmid):
-    return (
-        actor is not None
-        and "vm.console" in actor.capabilities
-        and state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is not None
-    )
+    if actor is None:
+        return False
+    row = state.db.owned_vm(actor.user.tenant_id, vmid)
+    if not _visible(row, actor):
+        return False
+    if "desktop.console" in actor.capabilities and row["desktop_user_id"] == actor.user.id:
+        return True
+    return "vm.console" in actor.capabilities
+
+
+@routes.secured("POST", "/api/desktop/console", "desktop.console", status_code=201)
+async def desktop_console(request: Request, response: Response):
+    """アカウントに紐付いた VM へ接続する。利用者は VM を指定できない。"""
+    actor = request.state.actor
+    state = request.app.state
+    vmid = state.db.desktop_vmid(actor.user.id)
+
+    def audit(action, result):
+        state.db.audit(
+            actor.user.username, action, result, tenant=actor.user.tenant,
+            target=f"vm:{vmid}" if vmid else None, source_ip=client_ip(request),
+        )
+
+    if vmid is None:
+        _audit_denial(state, actor, "desktop.console", "not_found", source_ip=client_ip(request))
+        raise ApiError(404, "not_found")
+    try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
+        status = await state.pve.vm_status(vmid)
+        if status.get("status") != "running":
+            await _start_desktop(state, vmid, status.get("status"), audit)
+            response.status_code = 202
+            return {"state": "starting"}
+    except VmNotFound:
+        audit("desktop.console", "not_found")
+        raise ApiError(404, "not_found") from None
+    token = state.console_grants.issue(actor.session_hash, vmid)
+    if token is None:
+        raise ApiError(429, "too_many_requests")
+    audit("desktop.console.grant", "ok")
+    return {"path": f"{CONSOLE_PATH}{token}"}
+
+
+async def _start_desktop(state, vmid, status, audit):
+    # 起動を待つ間は利用者の画面が再試行するため、同じ VM へ重ねて依頼しない
+    now = time.time()
+    if status != "stopped" or now - state.desktop_starts.get(vmid, 0) < DESKTOP_START_SECONDS:
+        return
+    audit("desktop.start", "requested")
+    state.desktop_starts[vmid] = now
+    try:
+        await state.pve.power(vmid, "start")
+    except PveError:
+        state.desktop_starts.pop(vmid, None)
+        audit("desktop.start", "failed")
+        raise
+    audit("desktop.start", "accepted")
 
 
 async def _serve_console(websocket):
@@ -567,8 +663,8 @@ async def _serve_console(websocket):
         or not _console_allowed(state, actor, grant.vmid)
         or connections.get(actor.user.id, 0) >= state.settings.console_max_connections
     ):
-        state.db.audit(
-            actor.user.username, "vm.console.connect", "denied", tenant=actor.user.tenant,
+        _audit_denial(
+            state, actor, "vm.console.connect", "denied",
             target=f"vm:{grant.vmid}" if grant else None, source_ip=ip,
         )
         await websocket.close(code=1008)
@@ -618,6 +714,7 @@ async def _relay_console(state, websocket, actor, grant, audit):
         await relay(
             MessagePipe(browser_stream, websocket.receive_bytes, websocket.send_bytes),
             MessagePipe(upstream_stream, upstream.recv, upstream.send),
+            lambda: forward_server_init(upstream_stream, websocket.send_bytes),
             state.settings.console_max_seconds, still_allowed, state.settings.console_recheck_seconds,
         )
     except (RfbError, TimeoutError, WebSocketDisconnect, KeyError):
@@ -728,7 +825,10 @@ def create_app(settings=None, pve=None, db=None):
     app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
     app.state.console_connections = {}
     app.state.background_tasks = set()
+    app.state.desktop_starts = {}
     app.state.action_limiter = auth.ActionLimiter()
+    app.state.read_limiter = auth.ActionLimiter(auth.READS_PER_MINUTE)
+    app.state.denial_limiter = auth.ActionLimiter(auth.RECORDED_DENIALS_PER_MINUTE)
     app.state.login_guard = auth.LoginGuard()
     app.state.password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
     app.include_router(routes.router)

@@ -197,11 +197,17 @@ async function loadVms() {
 }
 
 async function showPortal(me) {
+  // デスクトップだけを使う利用者は、一覧を経由しない
+  if (!me.capabilities.includes("vm.list") && me.capabilities.includes("desktop.console")) {
+    location.replace("/desktop.html");
+    return;
+  }
   applyAccount(me);
   $("login").hidden = true;
   $("account").hidden = false;
   $("vms").hidden = false;
   showMessage("");
+  if (!capabilities.includes("vm.list")) return showMessage("利用できる機能がありません。管理者に連絡してください。");
   await loadVms();
 }
 

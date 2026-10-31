@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS vm_ownership (
   reservation TEXT NOT NULL DEFAULT '',
   task_upid TEXT
 );
+CREATE TABLE IF NOT EXISTS user_desktops (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  vmid INTEGER NOT NULL UNIQUE REFERENCES vm_ownership(vmid)
+);
 CREATE TABLE IF NOT EXISTS iso_catalog (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -95,6 +99,11 @@ ADDED_COLUMNS = [
     ("vm_ownership", "task_upid", "TEXT"),
 ]
 
+OWNERSHIP_SELECT = (
+    "SELECT o.*, d.user_id AS desktop_user_id FROM vm_ownership o "
+    "LEFT JOIN user_desktops d ON d.vmid = o.vmid"
+)
+
 READY = "ready"
 CREATING = "creating"
 DELETING = "deleting"
@@ -129,7 +138,7 @@ class Database:
             conn.close()
 
     def _connect(self):
-        conn = sqlite3.connect(self.path, timeout=10)
+        conn = sqlite3.connect(self.path, timeout=5)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
@@ -317,14 +326,12 @@ class Database:
 
     def owned_vms(self, tenant_id):
         """{VM ID: 所有権の行} を返す。"""
-        rows = self._execute("SELECT * FROM vm_ownership WHERE tenant_id = ?", (tenant_id,))
+        rows = self._execute(f"{OWNERSHIP_SELECT} WHERE o.tenant_id = ?", (tenant_id,))
         return {row["vmid"]: dict(row) for row in rows}
 
     def owned_vm(self, tenant_id, vmid):
         """テナントが所有する VM の行を返す。所有していなければ None を返す。"""
-        rows = self._execute(
-            "SELECT * FROM vm_ownership WHERE tenant_id = ? AND vmid = ?", (tenant_id, vmid)
-        )
+        rows = self._execute(f"{OWNERSHIP_SELECT} WHERE o.tenant_id = ? AND o.vmid = ?", (tenant_id, vmid))
         return dict(rows[0]) if rows else None
 
     def owned_vm_uuid(self, tenant_id, vmid):
@@ -402,6 +409,17 @@ class Database:
             (READY,),
         )
         return [dict(row) for row in rows]
+
+    # デスクトップ
+    def bind_desktop(self, user_id, vmid):
+        self._execute("INSERT INTO user_desktops (user_id, vmid) VALUES (?, ?)", (user_id, vmid))
+
+    def unbind_desktop(self, user_id):
+        return self._change("DELETE FROM user_desktops WHERE user_id = ?", (user_id,))
+
+    def desktop_vmid(self, user_id):
+        rows = self._execute("SELECT vmid FROM user_desktops WHERE user_id = ?", (user_id,))
+        return rows[0]["vmid"] if rows else None
 
     # カタログ
     def add_iso(self, iso_id, display_name, volid):

@@ -10,6 +10,8 @@ from websockets.exceptions import WebSocketException
 
 POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
 MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
+# 基盤用の VM に付けるタグ。テナントへ渡さない
+INFRA_TAG = "vm-portal-infra"
 SIZE_IN_GIB = {"": 1 / 1024**3, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1, "T": 1024}
 
 
@@ -22,8 +24,9 @@ class PveError(Exception):
 
     @property
     def definitive(self):
-        """PVE が依頼を拒否したと確定できるか。通信の失敗やノードの不達は、処理された可能性が残る。"""
-        return self.status is not None and self.status < 595
+        """PVE が依頼を拒否したと確定できるか。PVE は処理の拒否を 500 までで返す。
+        通信の失敗や 501 以降（プロキシ、ノードの不達）は、処理された可能性が残る。"""
+        return self.status is not None and self.status <= 500
 
 
 class VmNotFound(Exception):
@@ -51,6 +54,23 @@ def vm_memory_mb(config):
     """VM の設定からメモリを求める。memory は数値か current=数値 の形を取る。"""
     match = re.search(r"\d+", str(config.get("memory", 0)))
     return int(match.group()) if match else 0
+
+
+def has_infra_tag(config):
+    return INFRA_TAG in re.split(r"[;,\s]+", str(config.get("tags", "")).lower())
+
+
+def created_by_task(config, upid):
+    """VM の作成時刻がタスクの開始より後か。UPID の 5 番目の欄は開始時刻の 16 進数。"""
+    created = re.search(r"(?:^|,)ctime=(\d+)", str(config.get("meta", "")))
+    if not created:
+        return False
+    fields = str(upid).split(":")
+    try:
+        started = int(fields[4], 16)
+    except (IndexError, ValueError):
+        return True  # 開始時刻を読めない UPID は、他の照合に任せる
+    return int(created.group(1)) >= started
 
 
 def task_succeeded(task):
