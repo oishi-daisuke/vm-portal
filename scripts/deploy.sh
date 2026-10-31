@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# コミット済みの内容をポータルの VM へデプロイする。接続先は .env から読む。
+# トークンなどの秘密情報は標準入力で渡し、コマンドの引数や出力に載せない。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+value() { grep -m1 "^$1=" .env | cut -d= -f2- | tr -d '\r'; }
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "コミットしていない変更があります" >&2
+  exit 1
+fi
+
+KEY=$(value PVE_SSH_KEY)
+KEY=${KEY/#\~/$HOME}
+PVE=$(value PVE_SSH_TARGET)
+TARGET=$(value PORTAL_SSH_TARGET)
+HOST=${TARGET#*@}
+ORIGIN="https://$HOST:8443"
+REVISION=$(git rev-parse --short HEAD)
+SSH=(ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+
+"${SSH[@]}" "$TARGET" "HOST='$HOST' bash -s" <<'REMOTE'
+set -euo pipefail
+timeout 400 cloud-init status --wait >/dev/null || true
+id vm-portal >/dev/null 2>&1 || sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin vm-portal
+sudo install -d -m 755 /opt/vm-portal /opt/vm-portal/releases
+sudo install -d -m 750 -o root -g vm-portal /etc/vm-portal
+sudo install -d -m 750 -o vm-portal -g vm-portal /var/lib/vm-portal
+if ! sudo test -f /etc/vm-portal/tls.key; then
+  sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 825 \
+    -subj "/CN=$HOST" -addext "subjectAltName=IP:$HOST" \
+    -keyout /etc/vm-portal/tls.key -out /etc/vm-portal/tls.crt 2>/dev/null
+  sudo chown root:vm-portal /etc/vm-portal/tls.key /etc/vm-portal/tls.crt
+  sudo chmod 640 /etc/vm-portal/tls.key
+fi
+REMOTE
+
+"${SSH[@]}" "$PVE" cat /etc/pve/pve-root-ca.pem \
+  | "${SSH[@]}" "$TARGET" sudo install -m 644 /dev/stdin /etc/vm-portal/pve-root-ca.pem
+
+{
+  echo "PVE_API_URL=$(value PVE_API_URL)"
+  echo "PVE_TOKEN_ID=$(value PVE_TOKEN_ID)"
+  echo "PVE_TOKEN_SECRET=$(value PVE_TOKEN_SECRET)"
+  echo "PVE_CA_FILE=/etc/vm-portal/pve-root-ca.pem"
+  echo "PORTAL_ORIGIN=$ORIGIN"
+  echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
+  echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
+  echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"
+} | "${SSH[@]}" "$TARGET" sudo install -m 640 -o root -g vm-portal /dev/stdin /etc/vm-portal/portal.env
+
+# Windows の改行変換が入らないよう、リポジトリの内容をそのまま送る
+git -c core.autocrlf=false archive --format=tar HEAD src docs/permission-matrix.yaml requirements.lock deploy \
+  | "${SSH[@]}" "$TARGET" "sudo rm -rf /opt/vm-portal/releases/$REVISION && sudo install -d /opt/vm-portal/releases/$REVISION && sudo tar -x -C /opt/vm-portal/releases/$REVISION"
+
+"${SSH[@]}" "$TARGET" "REVISION='$REVISION' bash -s" <<'REMOTE'
+set -euo pipefail
+RELEASE="/opt/vm-portal/releases/$REVISION"
+sudo test -x /opt/vm-portal/venv/bin/python || sudo python3 -m venv /opt/vm-portal/venv
+sudo /opt/vm-portal/venv/bin/pip install -q --disable-pip-version-check --require-hashes -r "$RELEASE/requirements.lock"
+sudo ln -sfn "$RELEASE" /opt/vm-portal/current
+sudo install -m 644 "$RELEASE/deploy/vm-portal.service" /etc/systemd/system/vm-portal.service
+sudo install -m 755 "$RELEASE/deploy/vm-portal-admin" /usr/local/bin/vm-portal-admin
+sudo systemctl daemon-reload
+sudo systemctl enable -q vm-portal
+sudo systemctl restart vm-portal
+for _ in $(seq 1 30); do
+  code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/api/me || true)
+  [ "$code" = 401 ] && { echo "デプロイしました: $REVISION"; exit 0; }
+  sleep 2
+done
+sudo journalctl -u vm-portal -n 30 --no-pager >&2
+exit 1
+REMOTE

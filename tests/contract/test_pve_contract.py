@@ -47,14 +47,14 @@ def test_version_supported(pve_factory):
 
 
 def test_list_contains_only_qemu_with_expected_fields(pve_factory, test_vm):
-    # 作成直後の VM は name が欠けるため、ポータルは name なしでも動く必要がある
-    deadline = time.time() + 60
+    # 作成直後の VM は name が欠けるか、同じ ID の前の VM の名前になる（docs/architecture.md を参照）
+    deadline = time.time() + 120
     while True:
         vms = call(pve_factory, "list_vms")
         assert all(vm["type"] == "qemu" for vm in vms)
         vm = next(vm for vm in vms if vm["vmid"] == test_vm)
         assert {"vmid", "status", "node"} <= set(vm)
-        if "name" in vm or time.time() > deadline:
+        if vm.get("name") == "vm-portal-contract" or time.time() > deadline:
             break
         time.sleep(2)
     assert vm["name"] == "vm-portal-contract"

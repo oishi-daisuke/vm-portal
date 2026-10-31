@@ -28,7 +28,11 @@ def normalize(name):
 
 def license_ok(entry):
     if "expression" in entry:
-        return any(part.strip() in ALLOWED for part in re.split(r"\s+OR\s+", entry["expression"]))
+        # OR はどれか1つ、AND はすべてが基準に合う必要がある
+        return any(
+            all(term.strip() in ALLOWED for term in re.split(r"\s+AND\s+", choice))
+            for choice in re.split(r"\s+OR\s+", entry["expression"])
+        )
     license_ = entry["license"]
     return (license_.get("id") or CLASSIFIERS.get(license_.get("name"))) in ALLOWED
 

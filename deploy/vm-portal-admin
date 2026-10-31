@@ -1,0 +1,7 @@
+#!/bin/sh
+# 管理者用 CLI をサービスと同じ利用者で実行する。例: sudo vm-portal-admin tenant-add テナント名
+exec sudo -u vm-portal env \
+  PORTAL_DB=/var/lib/vm-portal/portal.sqlite3 \
+  PYTHONPATH=/opt/vm-portal/current/src \
+  PYTHONDONTWRITEBYTECODE=1 \
+  /opt/vm-portal/venv/bin/python -m vm_portal.admin "$@"

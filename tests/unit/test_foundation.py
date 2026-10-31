@@ -193,6 +193,18 @@ def test_admin_cli_registers_and_audits(db, monkeypatch):
     assert not db.owns_vm(user.tenant_id, 9010)
 
 
+def test_admin_cli_deletes_user_and_empty_tenant(db):
+    matrix = load_matrix(MATRIX)
+    # VM や利用者が残るテナントは削除できない
+    with pytest.raises(sqlite3.IntegrityError):
+        admin.run(["tenant-delete", "tenant-b"], db, matrix)
+    admin.run(["user-delete", "bob"], db, matrix)
+    admin.run(["vm-unassign", "9002"], db, matrix)
+    admin.run(["tenant-delete", "tenant-b"], db, matrix)
+    assert db.user_by_name("bob") is None
+    assert db.tenant_id("tenant-b") is None
+
+
 def test_admin_cli_rejects_unknown_role_and_short_password(db, monkeypatch):
     matrix = load_matrix(MATRIX)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "a-long-enough-password")

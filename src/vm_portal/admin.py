@@ -34,6 +34,8 @@ def _parser():
     user.add_argument("--password-stdin", action="store_true")
     commands.add_parser("user-disable").add_argument("username")
     commands.add_parser("user-enable").add_argument("username")
+    commands.add_parser("user-delete").add_argument("username")
+    commands.add_parser("tenant-delete").add_argument("name")
     assign = commands.add_parser("vm-assign")
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
@@ -60,6 +62,13 @@ def run(argv, db, matrix):
         case "user-disable" | "user-enable":
             db.set_user_enabled(args.username, args.command == "user-enable")
             target = args.username
+        case "user-delete":
+            db.delete_user(args.username)
+            target = args.username
+        case "tenant-delete":
+            # 利用者か VM が残っていれば、外部キーの制約で失敗する
+            db.delete_tenant(args.name)
+            target = args.name
         case "vm-assign":
             db.assign_vm(args.vmid, _tenant_id(db, args.tenant))
             target = f"vm:{args.vmid}"
