@@ -149,11 +149,12 @@ def test_single_blank_listing_does_not_release_vm(carol, db, fake_pve):
     assert tenant_row(db) is not None
 
 
-def test_status_missing_from_resources_is_read_from_vm(login, fake_pve):
-    # 作成直後の VM は /cluster/resources に状態がない
+@pytest.mark.parametrize("stale", [{}, {"status": "running"}])
+def test_list_status_comes_from_vm_not_stale_resources(login, fake_pve, stale):
+    # 作成直後の VM は /cluster/resources の状態が欠けるか、前の VM の値になる
     alice = login("alice")
     original = fake_pve._resources
-    fake_pve._resources = lambda: [{k: v for k, v in vm.items() if k != "status"} for vm in original()]
+    fake_pve._resources = lambda: [{**{k: v for k, v in vm.items() if k != "status"}, **stale} for vm in original()]
     assert alice.get("/api/vms").json()[0]["status"] == "stopped"
 
 

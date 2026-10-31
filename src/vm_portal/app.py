@@ -270,10 +270,7 @@ async def list_vms(request: Request):
 
 
 async def _current_status(state, vm):
-    """作成の直後は /cluster/resources に状態がないため、VM から読み直す。"""
-    status = _public_status(vm.get("status"))
-    if status != "unknown":
-        return status
+    """/cluster/resources の状態は、作成直後に欠けるか、同じ ID の前の VM の値になるため使わない。"""
     try:
         return _public_status((await state.pve.vm_status(vm["vmid"], node=vm["node"])).get("status"))
     except (PveError, VmNotFound):

@@ -93,4 +93,6 @@ PVE 側の ACL とファイアウォールを使わない方針は、段階開�
 
 作成直後の VM は `name` が欠けることがあります。さらに、**VM ID を再利用した直後は、前の VM の名前が返ることがあります。**
 
-**決定:** 名前は VM の設定（`/nodes/{node}/qemu/{vmid}/config`）から取ります。
+状態（`status`）も同じで、作成直後は欠けるか、前の VM の値が返ることを実機で確認しました。
+
+**決定:** 名前は VM の設定（`/nodes/{node}/qemu/{vmid}/config`）から、状態は `/nodes/{node}/qemu/{vmid}/status/current` から取ります。`/cluster/resources` は VM の有無と所在の確認だけに使います。

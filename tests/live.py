@@ -56,8 +56,10 @@ def destroy_test_vm(env, vmid):
         "pvesh get /cluster/resources --type vm --output-format json | python3 -c "
         f"\"import json,sys; print([v['node'] for v in json.load(sys.stdin) if v['vmid']=={vmid}][0])\""
     )).strip()
+    # VM は別のノードにあることがある。pvesh なら所在のノードへ転送される
+    api = f"/nodes/{node}/qemu/{vmid}"
     ssh(env, env["PVE_SSH_TARGET"], (
-        f"for i in 1 2 3 4 5 6; do ssh -o BatchMode=yes {node} "
-        f"'qm stop {vmid} --skiplock 1 && qm destroy {vmid} --purge 1 --destroy-unreferenced-disks 0' && exit 0; "
+        f"for i in 1 2 3 4 5 6; do pvesh create {api}/status/stop --skiplock 1 >/dev/null 2>&1; "
+        f"pvesh delete {api} --purge 1 --destroy-unreferenced-disks 0 >/dev/null 2>&1 && exit 0; "
         "sleep 10; done; exit 1"
     ))
