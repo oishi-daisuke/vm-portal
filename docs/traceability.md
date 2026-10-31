@@ -15,7 +15,7 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-005 | permission-matrix: 全体 | src/vm_portal/app.py | test_foundation | n/a | n/a | test_authorization | n/a | 合格 |
 | REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | test_pve_contract | n/a | n/a | n/a | 合格 |
 | REQ-007 | dependencies.md | scripts/check_dependencies.py, ci.yml | CI | n/a | n/a | n/a | n/a | 合格 |
-| REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 実装中 |
+| REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 合格 |
 | REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-103 | vm.console | src/vm_portal/console.py, app.py, static/console.js | test_console | test_console_contract | test_portal_e2e | test_console_security | test_console_security | 合格 |
