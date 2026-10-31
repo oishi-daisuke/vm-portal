@@ -80,16 +80,21 @@ def test_power_cycle(pve_factory, test_vm):
     assert wait_for_status(pve_factory, test_vm, "running") == "running"
 
 
-def test_token_cannot_exceed_step1_privileges(pve_factory, test_vm):
-    # 最小権限の確認。VM の設定変更（VM.Config.*）は許可していない
+def test_token_cannot_exceed_approved_privileges(pve_factory, test_vm):
+    # 最小権限の確認。マトリクスにない権限の操作は PVE が拒否する
     async def inner():
         pve = pve_factory()
         try:
             node = next(vm["node"] for vm in await pve.list_vms() if vm["vmid"] == test_vm)
-            with pytest.raises(PveError, match="HTTP 403"):
-                await pve._request("PUT", f"/nodes/{node}/qemu/{test_vm}/config", data={"memory": 128})
-            with pytest.raises(PveError, match="HTTP 403"):
-                await pve._request("POST", f"/nodes/{node}/termproxy")
+            for method, path, data in (
+                ("POST", f"/nodes/{node}/termproxy", None),
+                ("POST", f"/nodes/{node}/qemu/{test_vm}/migrate", {"target": node}),
+                ("POST", f"/nodes/{node}/qemu/{test_vm}/snapshot", {"snapname": "contract"}),
+                ("POST", "/access/users", {"userid": "contract@pve"}),
+                ("POST", "/storage", {"storage": "contract", "type": "dir", "path": "/tmp/contract"}),
+            ):
+                with pytest.raises(PveError, match="HTTP 403"):
+                    await pve._request(method, path, data=data)
         finally:
             await pve.aclose()
     run(inner())
