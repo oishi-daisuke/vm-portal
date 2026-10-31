@@ -1,5 +1,7 @@
 .env
 .venv/
+.venv-runtime/
+sbom-out/
 __pycache__/
 *.pyc
 *.sqlite3

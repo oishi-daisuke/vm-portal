@@ -1,0 +1,10 @@
+[project]
+name = "vm-portal"
+version = "0.0.0"
+requires-python = ">=3.12"
+license = "MIT"
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "."]
+testpaths = ["tests/unit", "tests/security"]
+markers = ["contract: 実 PVE に接続するテスト", "e2e: 実際のブラウザで操作するテスト"]

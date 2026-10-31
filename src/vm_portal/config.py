@@ -1,0 +1,52 @@
+"""環境変数から設定を読む。"""
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _required(env, name):
+    value = env.get(name, "").strip()
+    if not value:
+        raise ConfigError(f"環境変数 {name} がありません")
+    return value
+
+
+def _origin(value):
+    parts = urlsplit(value)
+    if parts.scheme != "https" or not parts.netloc or parts.path not in ("", "/"):
+        raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください")
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+@dataclass(frozen=True)
+class Settings:
+    pve_api_url: str
+    pve_token_id: str
+    pve_token_secret: str = field(repr=False)
+    pve_ca_file: str
+    origin: str
+    db_path: str
+    matrix_file: str = str(REPO_ROOT / "docs" / "permission-matrix.yaml")
+    session_hours: int = 8
+    console_token_seconds: int = 30
+    console_max_seconds: int = 4 * 3600
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        return cls(
+            pve_api_url=_required(env, "PVE_API_URL").rstrip("/"),
+            pve_token_id=_required(env, "PVE_TOKEN_ID"),
+            pve_token_secret=_required(env, "PVE_TOKEN_SECRET"),
+            pve_ca_file=_required(env, "PVE_CA_FILE"),
+            origin=_origin(_required(env, "PORTAL_ORIGIN")),
+            db_path=_required(env, "PORTAL_DB"),
+            matrix_file=env.get("PORTAL_MATRIX_FILE") or cls.matrix_file,
+        )

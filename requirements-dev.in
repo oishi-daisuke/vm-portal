@@ -1,0 +1,5 @@
+# テストと依存関係の検査に使う。実行時には入れない。
+-c requirements.lock
+cyclonedx-bom
+pip-audit
+pytest
