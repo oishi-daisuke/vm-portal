@@ -8,13 +8,13 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 
 | 要件 | 設計（権限マトリクス、設計書） | 実装 | 単体 | 契約 | E2E | 認可 | 漏えい | 状態 |
 |---|---|---|---|---|---|---|---|---|
-| REQ-001 | architecture.md | - | - | n/a | - | - | n/a | 未着手 |
-| REQ-002 | permission-matrix: roles | - | - | n/a | - | - | n/a | 未着手 |
-| REQ-003 | architecture.md: 脅威モデル | - | - | n/a | - | - | - | 未着手 |
-| REQ-004 | architecture.md: 脅威モデル | - | - | n/a | - | n/a | - | 未着手 |
-| REQ-005 | permission-matrix: 全体 | - | - | n/a | n/a | - | n/a | 未着手 |
-| REQ-006 | permission-matrix: pve_minimum | - | - | - | n/a | n/a | n/a | 未着手 |
-| REQ-007 | dependencies.md | - | - | n/a | n/a | n/a | n/a | 未着手 |
+| REQ-001 | architecture.md | src/vm_portal/app.py, auth.py | test_foundation | n/a | - | - | n/a | 実装中 |
+| REQ-002 | permission-matrix: roles | src/vm_portal/matrix.py | test_foundation | n/a | - | - | n/a | 実装中 |
+| REQ-003 | architecture.md: 脅威モデル | src/vm_portal/db.py, admin.py | test_foundation | n/a | - | - | - | 実装中 |
+| REQ-004 | architecture.md: 脅威モデル | src/vm_portal/db.py | test_foundation | n/a | - | n/a | - | 実装中 |
+| REQ-005 | permission-matrix: 全体 | src/vm_portal/app.py | test_foundation | n/a | n/a | - | n/a | 実装中 |
+| REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | - | n/a | n/a | n/a | 実装中 |
+| REQ-007 | dependencies.md | scripts/check_dependencies.py, ci.yml | CI | n/a | n/a | n/a | n/a | 合格 |
 | REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 実装中 |
 | REQ-101 | vm.list, vm.status | - | - | - | - | - | - | 未着手 |
 | REQ-102 | vm.power | - | - | - | - | - | - | 未着手 |

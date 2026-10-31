@@ -1,0 +1,7 @@
+# 実行時の依存関係。追加するときは docs/dependencies.md の基準を確認する。
+cryptography
+fastapi
+httpx
+pyyaml
+uvicorn
+websockets
