@@ -154,7 +154,11 @@ def test_step3_lifecycle(page, origin, step3, internal_words, env):
     expect(page.locator("#backup-usage")).to_contain_text("/ 2.0 GB")
     backup.get_by_role("button", name="リストア").click()
     expect(page.locator("#protect-notice")).to_contain_text("リストアを受け付けました")
+    # リストアの間も、VM は一覧から消えない
+    assert page.request.get(f"{origin}/api/vms/{first}/backups").json()["busy"] is True
+    assert [vm["status"] for vm in page.request.get(f"{origin}/api/vms").json() if vm["vmid"] == first] == ["restoring"]
     expect(page.locator("#protect-busy")).to_be_hidden(timeout=TASK_MS)
+    expect(page.locator("#protect-error")).to_be_hidden()
     expect(page.locator("#snapshot-rows tr")).to_have_count(0)
 
     # HA。有効にしても停止中の VM は起動しない

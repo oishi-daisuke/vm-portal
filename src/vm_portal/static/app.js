@@ -2,7 +2,7 @@ import { initProtection, protectButton, updateProtection } from "/protection.js"
 
 const $ = (id) => document.getElementById(id);
 
-const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中" };
+const STATUS_LABELS = { running: "稼働中", stopped: "停止", paused: "一時停止", unknown: "不明", creating: "作成中", deleting: "削除中", restoring: "リストア中" };
 const CREATE_ERRORS = {
   vmid_in_use: "この VM ID はすでに使われています。",
   invalid_request: "入力内容を確認してください。",
@@ -162,7 +162,7 @@ function vmRow(vm) {
 
   const actions = document.createElement("div");
   actions.className = "actions";
-  if (vm.status === "creating" || vm.status === "deleting") {
+  if (["creating", "deleting", "restoring"].includes(vm.status)) {
     row.insertCell().append(actions);
     return row;
   }
@@ -207,7 +207,7 @@ async function loadVms() {
   updateProtection(capabilities, vms);
   // 作成中、削除中、状態が不明の VM があれば、確定するまで一覧を更新する
   clearTimeout(refreshTimer);
-  if (vms.some((vm) => ["creating", "deleting", "unknown"].includes(vm.status))) {
+  if (vms.some((vm) => ["creating", "deleting", "restoring", "unknown"].includes(vm.status))) {
     refreshTimer = setTimeout(loadVms, 3000);
   }
 }

@@ -138,10 +138,18 @@ def resume_operations(state):
             logger.warning("処理の結果が不明な VM があります: %s", op["vmid"])
 
 
+def _is_restoring(state, vmid):
+    """リストアの間は PVE の設定から VM の固有値が消える。VM を見失ったと判断しない。"""
+    op = state.db.operation(vmid)
+    return op is not None and op["kind"] == BACKUP_RESTORE
+
+
 @routes.secured("GET", "/api/vms/{vmid}/snapshots", "vm.snapshot.read")
 async def list_snapshots(vmid: VmId, request: Request):
     actor = _protectable(request, vmid)
     state = request.app.state
+    if _is_restoring(state, vmid):
+        return {"items": [], "limit": MAX_SNAPSHOTS, "busy": True}
     try:
         config, node = await _identity_and_node(state, actor, vmid)
     except VmNotFound:
@@ -235,11 +243,23 @@ async def rollback_snapshot(vmid: VmId, snapshot_id: ItemId, request: Request):
     )
 
 
+def _public_backup(row):
+    return {"id": row["id"], "created_at": int(row["created_at"]), "size_bytes": row["size_bytes"], "state": row["state"]}
+
+
 @routes.secured("GET", "/api/vms/{vmid}/backups", "vm.backup.read")
 async def list_backups(vmid: VmId, request: Request):
     actor = _protectable(request, vmid)
     state = request.app.state
     tenant_id = actor.user.tenant_id
+    if _is_restoring(state, vmid):
+        uuid = state.db.owned_vm_uuid(tenant_id, vmid)
+        return {
+            "items": [_public_backup(row) for row in state.db.backups(vmid, tenant_id, uuid)],
+            "limit": MAX_BACKUPS,
+            "busy": True,
+            "capacity": state.db.backup_capacity(tenant_id),
+        }
     try:
         config, node = await _identity_and_node(state, actor, vmid)
     except VmNotFound:
@@ -251,10 +271,7 @@ async def list_backups(vmid: VmId, request: Request):
     missing = [row["id"] for row in rows if row["state"] == READY and row["volid"] not in present]
     state.db.forget_backups(missing)
     return {
-        "items": [
-            {"id": row["id"], "created_at": int(row["created_at"]), "size_bytes": row["size_bytes"], "state": row["state"]}
-            for row in rows if row["id"] not in missing
-        ],
+        "items": [_public_backup(row) for row in rows if row["id"] not in missing],
         "limit": MAX_BACKUPS,
         "busy": state.db.operation(vmid) is not None,
         "capacity": state.db.backup_capacity(tenant_id),
@@ -387,7 +404,8 @@ async def read_ha(vmid: VmId, request: Request):
     state = request.app.state
     ha = _ha_client(state)
     try:
-        await _verify_identity(state, actor.user.tenant_id, vmid)
+        if not _is_restoring(state, vmid):
+            await _verify_identity(state, actor.user.tenant_id, vmid)
     except VmNotFound:
         raise ApiError(404, "not_found") from None
     return {"enabled": vmid in await ha.ha_vmids()}

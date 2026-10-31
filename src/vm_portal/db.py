@@ -157,6 +157,7 @@ SNAPSHOT_ROLLBACK = "snapshot.rollback"
 BACKUP_RUN = "backup.run"
 BACKUP_RESTORE = "backup.restore"
 BACKUP_DELETE = "backup.delete"
+RESTORING = "restoring"
 GIB = 1024**3
 
 
@@ -651,6 +652,14 @@ class Database:
     def operation(self, vmid):
         rows = self._execute("SELECT * FROM vm_operations WHERE vmid = ?", (vmid,))
         return dict(rows[0]) if rows else None
+
+    def restoring_vms(self, tenant_id):
+        rows = self._execute(
+            "SELECT p.vmid FROM vm_operations p JOIN vm_ownership o ON o.vmid = p.vmid "
+            "WHERE o.tenant_id = ? AND p.kind = ?",
+            (tenant_id, BACKUP_RESTORE),
+        )
+        return {row["vmid"] for row in rows}
 
     def unfinished_operations(self):
         rows = self._execute(
