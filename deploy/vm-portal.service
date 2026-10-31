@@ -9,10 +9,17 @@ Group=vm-portal
 EnvironmentFile=/etc/vm-portal/portal.env
 Environment=PYTHONPATH=/opt/vm-portal/current/src
 Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONSAFEPATH=1
 WorkingDirectory=/opt/vm-portal/current
 ExecStart=/opt/vm-portal/venv/bin/python -m vm_portal
 Restart=on-failure
 RestartSec=5
+UMask=0077
+MemoryMax=1500M
+TasksMax=256
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

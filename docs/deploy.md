@@ -42,6 +42,10 @@ sudo vm-portal-admin user-add 利用者名 --tenant テナント名 --role step1
 sudo vm-portal-admin vm-assign VMのID --tenant テナント名
 ```
 
+- `vm-assign` は PVE から VM の UUID を読み、一緒に登録します。VM を作り直したら、`vm-unassign` してから登録し直します。
+- タグ `vm-portal-infra` の付いた VM は割り当てられません。
+- 対象がないコマンドは、エラーで終了します。
+
 ## テスト
 
 開発 PC から検証環境へ実行します。E2E は開発 PC の Edge を使い、テスト用の VM ID の範囲に VM を作って片付けます。

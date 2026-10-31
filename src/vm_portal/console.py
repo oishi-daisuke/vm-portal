@@ -13,6 +13,7 @@ RFB_VERSION = b"RFB 003.008\n"
 SECURITY_NONE = 1
 SECURITY_VNC = 2
 HANDSHAKE_SECONDS = 15
+MAX_PENDING_GRANTS = 5
 
 
 class RfbError(Exception):
@@ -105,6 +106,8 @@ class ConsoleGrants:
     def issue(self, session_hash, vmid):
         now = time.time()
         self._grants = {key: grant for key, grant in self._grants.items() if grant.expires_at > now}
+        if sum(grant.session_hash == session_hash for grant in self._grants.values()) >= MAX_PENDING_GRANTS:
+            return None
         token = auth.new_token()
         self._grants[auth.token_hash(token)] = ConsoleGrant(session_hash, vmid, now + self._ttl)
         return token

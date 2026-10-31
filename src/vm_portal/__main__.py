@@ -15,6 +15,9 @@ def main():
         ssl_keyfile=os.environ["PORTAL_TLS_KEY"],
         access_log=False,
         server_header=False,
+        # INFO ではコンソールのトークンを含むパスが記録される
+        log_level="warning",
+        limit_concurrency=256,
     )
 
 

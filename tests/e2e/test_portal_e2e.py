@@ -6,7 +6,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect
 
 from tests.live import E2E_PASSWORD as PASSWORD
-from tests.live import ssh
+from tests.live import create_test_vm, destroy_test_vm, free_test_vmids, ssh
 
 pytestmark = pytest.mark.e2e
 
@@ -150,6 +150,30 @@ def test_authorization_against_real_pve(api, tenants, origin):
     assert alice.post(f"/api/vms/{own}/power", json={"action": "start", "node": "x"}).status_code == 400
     evil = alice.post(f"/api/vms/{own}/power", json={"action": "start"}, headers={"Origin": "https://evil.invalid"})
     assert evil.status_code == 403
+
+
+def test_reused_vmid_is_hidden_from_previous_tenant(api, env, tenants):
+    vmid = free_test_vmids(env)[0]
+    admin = f"sudo vm-portal-admin vm-assign {vmid} --tenant e2e-a"
+    create_test_vm(env, vmid, "e2e-first-vm")
+    try:
+        ssh(env, env["PORTAL_SSH_TARGET"], admin)
+        alice = api("e2e-alice")
+        assert alice.get(f"/api/vms/{vmid}").status_code == 200
+        destroy_test_vm(env, vmid)
+        create_test_vm(env, vmid, "e2e-second-vm")
+        assert alice.get(f"/api/vms/{vmid}").status_code == 404
+        assert alice.post(f"/api/vms/{vmid}/power", json={"action": "stop"}).status_code == 404
+        assert alice.post(f"/api/vms/{vmid}/console").status_code == 404
+        assert vmid not in [vm["vmid"] for vm in alice.get("/api/vms").json()]
+    finally:
+        ssh(env, env["PORTAL_SSH_TARGET"], f"sudo vm-portal-admin vm-unassign {vmid}")
+        destroy_test_vm(env, vmid)
+
+
+def test_infrastructure_vm_cannot_be_assigned(env, tenants):
+    with pytest.raises(RuntimeError):
+        ssh(env, env["PORTAL_SSH_TARGET"], f"sudo vm-portal-admin vm-assign {env['PORTAL_VMID']} --tenant e2e-a")
 
 
 def test_portal_vm_holds_no_ssh_private_key(env):

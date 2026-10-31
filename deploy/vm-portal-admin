@@ -1,7 +1,11 @@
 #!/bin/sh
 # 管理者用 CLI をサービスと同じ利用者で実行する。例: sudo vm-portal-admin tenant-add テナント名
+# vm-assign は PVE に問い合わせるため、サービスの設定を読み込む。
+ACTOR="${SUDO_USER:-$(id -un)}"
+cd / || exit 1
 exec sudo -u vm-portal env \
-  PORTAL_DB=/var/lib/vm-portal/portal.sqlite3 \
+  PORTAL_ADMIN_ACTOR="$ACTOR" \
   PYTHONPATH=/opt/vm-portal/current/src \
   PYTHONDONTWRITEBYTECODE=1 \
-  /opt/vm-portal/venv/bin/python -m vm_portal.admin "$@"
+  PYTHONSAFEPATH=1 \
+  sh -c 'set -a; . /etc/vm-portal/portal.env; set +a; exec /opt/vm-portal/venv/bin/python -m vm_portal.admin "$@"' sh "$@"

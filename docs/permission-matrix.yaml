@@ -79,10 +79,12 @@ capabilities:
     token: portal-vm
     api:
       - {method: GET, path: "/nodes/{node}/qemu/{vmid}/status/current"}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/config"}
     pve_privileges: [VM.Audit]
     evidence: schema
     expose: [status, uptime]
-    hide: [node, pid, lock, qmpstatus]
+    hide: [node, pid, lock, qmpstatus, config]
+    note: config は VM ID の再利用を見分けるため、全ての VM 操作の前に読んで smbios1 の uuid を照合する。vm.list の名前もここから取る。config の内容は利用者へ返さない。
   vm.power:
     step: 1
     requirements: [REQ-102]
