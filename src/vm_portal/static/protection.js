@@ -77,8 +77,9 @@ async function act(method, path, body, accepted, failed) {
     showError(await errorText(response, failed));
     return false;
   }
-  showNotice(accepted);
+  // 処理中の表示と通知が前後しないよう、先に一覧を更新する
   await refreshDialog();
+  showNotice(accepted);
   return true;
 }
 
