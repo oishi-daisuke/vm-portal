@@ -4,8 +4,15 @@ import ssl
 import httpx
 
 
+POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
+
+
 class PveError(Exception):
     """PVE との通信に失敗した。内容は利用者へ返さない。"""
+
+
+class VmNotFound(Exception):
+    """PVE に VM がない。"""
 
 
 def _version_tuple(version):
@@ -50,3 +57,27 @@ class PveClient:
 
     async def version(self):
         return (await self._request("GET", "/version"))["version"]
+
+    async def list_vms(self):
+        """QEMU の VM だけを返す。LXC とテンプレートは扱わない。"""
+        resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
+        return [
+            resource for resource in resources
+            if resource.get("type") == "qemu" and not resource.get("template")
+        ]
+
+    async def _node_of(self, vmid):
+        for vm in await self.list_vms():
+            if vm.get("vmid") == vmid:
+                return vm["node"]
+        raise VmNotFound(vmid)
+
+    async def vm_status(self, vmid):
+        node = await self._node_of(vmid)
+        return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/status/current")
+
+    async def power(self, vmid, action):
+        if action not in POWER_ACTIONS:
+            raise ValueError(action)
+        node = await self._node_of(vmid)
+        await self._request("POST", f"/nodes/{node}/qemu/{vmid}/status/{action}")

@@ -3,9 +3,10 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
+from fastapi import Path as FastApiPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -16,7 +17,7 @@ from . import auth
 from .config import Settings
 from .db import Database, User
 from .matrix import load_matrix
-from .pve import PveClient, PveError, supports
+from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports
 
 COOKIE = "__Host-vm_portal_session"
 PUBLIC = "public"  # 認証なしで呼べる経路
@@ -37,6 +38,18 @@ class StrictModel(BaseModel):
 class LoginRequest(StrictModel):
     username: Annotated[str, Field(min_length=1, max_length=64)]
     password: Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class PowerRequest(StrictModel):
+    action: Literal[POWER_ACTIONS]
+
+
+VmId = Annotated[int, FastApiPath(ge=100, le=999_999_999)]
+PUBLIC_STATUSES = {"running", "stopped", "paused"}
+
+
+def _public_status(status):
+    return status if status in PUBLIC_STATUSES else "unknown"
 
 
 @dataclass(frozen=True)
@@ -147,6 +160,59 @@ def me(request: Request):
         "tenant": actor.user.tenant,
         "capabilities": sorted(actor.capabilities),
     }
+
+
+def _own_vm_or_404(request, vmid):
+    """他テナントの VM と存在しない VM を区別させない。PVE へ問い合わせる前に確認する。"""
+    actor = request.state.actor
+    if not request.app.state.db.owns_vm(actor.user.tenant_id, vmid):
+        request.app.state.db.audit(
+            actor.user.username, "vm.access", "not_found", tenant=actor.user.tenant,
+            target=f"vm:{vmid}", source_ip=client_ip(request),
+        )
+        raise ApiError(404, "not_found")
+    return actor
+
+
+@routes.secured("GET", "/api/vms", "vm.list")
+async def list_vms(request: Request):
+    actor = request.state.actor
+    state = request.app.state
+    owned = state.db.owned_vmids(actor.user.tenant_id)
+    vms = [vm for vm in await state.pve.list_vms() if vm.get("vmid") in owned]
+    return [
+        {"vmid": vm["vmid"], "name": str(vm.get("name", "")), "status": _public_status(vm.get("status"))}
+        for vm in sorted(vms, key=lambda vm: vm["vmid"])
+    ]
+
+
+@routes.secured("GET", "/api/vms/{vmid}", "vm.status")
+async def vm_status(vmid: VmId, request: Request):
+    _own_vm_or_404(request, vmid)
+    try:
+        status = await request.app.state.pve.vm_status(vmid)
+    except VmNotFound:
+        raise ApiError(404, "not_found") from None
+    return {"status": _public_status(status.get("status")), "uptime": int(status.get("uptime", 0))}
+
+
+@routes.secured("POST", "/api/vms/{vmid}/power", "vm.power", status_code=202)
+async def vm_power(vmid: VmId, body: PowerRequest, request: Request):
+    actor = _own_vm_or_404(request, vmid)
+    state = request.app.state
+    result = "failed"
+    try:
+        await state.pve.power(vmid, body.action)
+        result = "accepted"
+    except VmNotFound:
+        result = "not_found"
+        raise ApiError(404, "not_found") from None
+    finally:
+        state.db.audit(
+            actor.user.username, f"vm.power.{body.action}", result, tenant=actor.user.tenant,
+            target=f"vm:{vmid}", source_ip=client_ip(request),
+        )
+    return {"accepted": True}
 
 
 def _security_headers(response, settings):
