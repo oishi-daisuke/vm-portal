@@ -25,6 +25,9 @@ STEP3_VM_PATHS = {
     "/api/vms/{vmid}/snapshots",
     "/api/vms/{vmid}/snapshots/{snapshot_id}",
     "/api/vms/{vmid}/snapshots/{snapshot_id}/rollback",
+    "/api/vms/{vmid}/backups",
+    "/api/vms/{vmid}/backups/{backup_id}",
+    "/api/vms/{vmid}/backups/{backup_id}/restore",
 }
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
@@ -113,6 +116,12 @@ class FakePve:
         self.task_unreachable = False
         self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
         self.snapshots = {}
+        self.backups = []
+        self.backup_extra_volume = False
+        self.volume_delete_fails = False
+        self.restored = []
+        self.unused_disk = False
+        self.backup_serial = 0
         self.operation_fails = False
         self.operation_task_fails = False
         self.operation_stays_running = False
@@ -145,6 +154,10 @@ class FakePve:
         parts = path.strip("/").split("/")
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["snapshot"]:
             return self._snapshot(request, int(parts[3]), parts[5:])
+        if parts[:1] == ["nodes"] and parts[2:] == ["vzdump"]:
+            return self._vzdump(request)
+        if parts[:1] == ["nodes"] and parts[2] == "storage" and parts[4:5] == ["content"]:
+            return self._content(request, "/".join(parts[5:]))
         if request.method == "POST" and parts[:1] == ["nodes"] and parts[2:] == ["qemu"]:
             return self._create(request)
         if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
@@ -171,6 +184,7 @@ class FakePve:
             lock = {"lock": "create"} if self.create_stays_locked else {}
             return httpx.Response(200, json={"data": {
                 **lock, "name": self.vms[vmid]["name"], "memory": 1024,
+                **({"unused0": f"{SECRET_STORAGE}:{vmid}/vm-{vmid}-disk-9.qcow2"} if self.unused_disk else {}),
                 "meta": f"creation-qemu=11.1.3,ctime={self.created_at}", "scsi0": f"{SECRET_STORAGE}:vm-disk",
                 "net0": "virtio,bridge=vmbr-secret", "tags": self.vms[vmid].get("tags", "internal-tag"),
                 "smbios1": f"uuid={self.uuids.get(vmid, fake_uuid(vmid))}",
@@ -206,10 +220,43 @@ class FakePve:
             return self._operation(lambda: names.remove(rest[0]))
         return self._operation(lambda: None)
 
+    def _new_volume(self, vmid):
+        self.backup_serial += 1
+        self.backups.append({
+            "volid": f"{SECRET_STORAGE}:backup/vzdump-qemu-{vmid}-{self.backup_serial}.vma.zst", "vmid": vmid,
+            "size": 1024 * self.backup_serial, "ctime": 0x7000_0000 + self.backup_serial, "format": "vma.zst",
+            "subtype": "qemu", "content": "backup", "notes": f"on {SECRET_NODE}",
+        })
+
+    def _vzdump(self, request):
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+
+        def apply():
+            self._new_volume(int(params["vmid"]))
+            if self.backup_extra_volume:
+                self._new_volume(int(params["vmid"]))
+        return self._operation(apply)
+
+    def _content(self, request, volume):
+        if request.method == "GET":
+            vmid = request.url.params.get("vmid")
+            items = [b for b in self.backups if vmid is None or str(b["vmid"]) == vmid]
+            return httpx.Response(200, json={"data": items})
+        if request.method == "DELETE":
+            if self.volume_delete_fails:
+                return httpx.Response(500, json={"errors": f"cannot remove on {SECRET_NODE}"})
+            return self._operation(lambda: self.backups.remove(next(b for b in self.backups if b["volid"] == volume)))
+        return httpx.Response(404, json={"data": None})
+
     def _create(self, request):
         if self.create_fail:
             return httpx.Response(500, json={"errors": f"storage full on {SECRET_NODE}"})
         params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        if "archive" in params:
+            def restore():
+                self.restored.append(params)
+                self.snapshots.get(int(params["vmid"]), []).clear()
+            return self._operation(restore)
         if not self.create_silently_fails:
             self.vms[int(params["vmid"])] = {"name": params["name"], "status": "stopped"}
         if self.create_times_out:
