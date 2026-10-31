@@ -95,4 +95,4 @@ def internal_words(env):
     target = env["PVE_SSH_TARGET"]
     nodes = ssh(env, target, "pvesh get /nodes --output-format json | python3 -c \"import json,sys; print('\\n'.join(n['node'] for n in json.load(sys.stdin)))\"").split()
     storages = ssh(env, target, "pvesm status | tail -n +2 | cut -d' ' -f1").split()
-    return [*nodes, *storages, "vmbr0", "UPID", "vncticket", "PVEVNC", env["PVE_TOKEN_ID"], env["PVE_TOKEN_SECRET"], env["PVE_API_URL"]]
+    return [*nodes, *storages, "vmbr0", "UPID", "vncticket", "PVEVNC", env["PVE_TOKEN_ID"], env["PVE_TOKEN_SECRET"], env["PVE_API_URL"], env["PVE_HA_TOKEN_ID"], env["PVE_HA_TOKEN_SECRET"], "vzdump", "volid"]

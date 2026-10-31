@@ -94,6 +94,7 @@ button.primary { margin-top: 12px; padding: 8px 12px; color: var(--accent-text);
 button.danger { color: var(--danger); }
 button.primary-small { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
 dialog { width: min(420px, calc(100vw - 32px)); padding: 0; color: inherit; background: transparent; border: 0; }
+dialog.wide { width: min(760px, calc(100vw - 32px)); }
 dialog::backdrop { background: rgb(0 0 0 / 45%); }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -118,6 +119,13 @@ td.vm-id { font-variant-numeric: tabular-nums; }
 .status-running { color: var(--ok); font-weight: 600; }
 .status-stopped, .status-paused, .status-unknown, .status-creating, .status-deleting { color: var(--muted); }
 .actions { display: flex; gap: 6px; align-items: center; }
+
+.spaced { margin-top: 32px; }
+h3 { margin: 16px 0 4px; font-size: 1rem; }
+.inline-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.inline-form input { flex: 1; min-width: 160px; }
+.choices { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; }
+.choice { color: var(--text); }
 
 .console-page { display: flex; flex-direction: column; height: 100dvh; }
 .console-page main { flex: 1; width: 100%; max-width: none; min-height: 0; padding: 0; background: #000; }

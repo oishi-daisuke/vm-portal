@@ -71,6 +71,7 @@ def _parser():
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
     commands.add_parser("vm-operation-clear").add_argument("vmid", type=int)
     commands.add_parser("backup-purge").add_argument("vmid", type=int)
+    commands.add_parser("vm-rule-clear").add_argument("vmid", type=int)
     desktop = commands.add_parser("desktop-bind")
     desktop.add_argument("username")
     desktop.add_argument("vmid", type=int)
@@ -264,6 +265,12 @@ def _apply(args, db, matrix, pve):
                     pve.delete_volume(backup["volid"])
                 db.delete_backup(backup["id"])
             return f"vm:{args.vmid}", None, f"deleted={len(backups)}"
+        case "vm-rule-clear":
+            rule = db.rule_of_vm(args.vmid)
+            _require_change(rule, args.vmid)
+            db.delete_rule(rule["id"])
+            print(f"記録を削除しました。PVE のルール {rule['id']} は残るので確認してください")
+            return f"rule:{rule['id']}", None, "ok"
         case "desktop-bind":
             user = db.user_by_name(args.username)
             _require_change(user, args.username)
