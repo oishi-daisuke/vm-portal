@@ -6,7 +6,7 @@
 
 | 名前 | バージョン | 用途 | 種別 | ライセンス | 採用理由 | 導入 PR |
 |---|---|---|---|---|---|---|
-| noVNC | 1.7.0 | ブラウザのコンソール画面 | 同梱 | MPL-2.0 | VNC の標準的なブラウザ実装。改変せずに同梱する | #10 |
+| noVNC | 1.7.0 | ブラウザのコンソール画面 | 同梱 | MPL-2.0 AND BSD-2-Clause AND BSD-3-Clause | VNC の標準的なブラウザ実装。改変せずに同梱する | #10 |
 | pako | noVNC 1.7.0 に同梱 | noVNC の zlib 展開 | 同梱 | MIT | noVNC に含まれる | #10 |
 | actions/checkout | v7.0.1（コミット固定） | CI でのソース取得 | 開発時 | MIT | GitHub Actions の標準的な取得手段 | #4 |
 | actions/upload-artifact | v7.0.2（コミット固定） | SBOM の保存 | 開発時 | MIT | GitHub Actions の標準的な保存手段 | #8 |

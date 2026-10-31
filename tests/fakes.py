@@ -64,6 +64,10 @@ class FakeVncServer:
         self.closed = True
 
 
+def fake_uuid(vmid):
+    return f"00000000-0000-4000-8000-{vmid:012d}"
+
+
 class FakePve:
     def __init__(self, version="9.2.25"):
         self.version = version
@@ -78,6 +82,7 @@ class FakePve:
         }
         self.containers = {9003: {"name": "a-container", "status": "running"}}
         self.templates = {9004: {"name": "a-template", "status": "stopped"}}
+        self.uuids = {}
 
     def _resources(self):
         def entry(vmid, vm, kind="qemu", template=0):
@@ -111,6 +116,13 @@ class FakePve:
                     "node": SECRET_NODE, "pid": 1234, "lock": "backup",
                 }})
             return httpx.Response(200, json={"data": SECRET_UPID})
+        if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:] == ["config"]:
+            vmid = int(parts[3])
+            return httpx.Response(200, json={"data": {
+                "name": self.vms[vmid]["name"], "memory": 1024, "scsi0": f"{SECRET_STORAGE}:vm-disk",
+                "net0": "virtio,bridge=vmbr-secret", "tags": self.vms[vmid].get("tags", "internal-tag"),
+                "smbios1": f"uuid={self.uuids.get(vmid, fake_uuid(vmid))}",
+            }})
         if parts[:1] == ["nodes"] and parts[-1] == "vncproxy":
             return httpx.Response(200, json={"data": {
                 "ticket": TICKET, "port": "5900", "user": "svc@pve",

@@ -20,9 +20,15 @@ def _required(env, name):
 
 def _origin(value):
     parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.netloc or parts.path not in ("", "/"):
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.path not in ("", "/"):
         raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください")
     return f"{parts.scheme}://{parts.netloc}"
+
+
+def _https_url(value):
+    if urlsplit(value).scheme != "https":
+        raise ConfigError("PVE_API_URL は https:// で指定してください")
+    return value.rstrip("/")
 
 
 @dataclass(frozen=True)
@@ -37,13 +43,14 @@ class Settings:
     session_hours: int = 8
     console_token_seconds: int = 30
     console_max_seconds: int = 4 * 3600
-    console_recheck_seconds: float = 30
+    console_recheck_seconds: float = 5
+    console_max_connections: int = 3
 
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
         return cls(
-            pve_api_url=_required(env, "PVE_API_URL").rstrip("/"),
+            pve_api_url=_https_url(_required(env, "PVE_API_URL")),
             pve_token_id=_required(env, "PVE_TOKEN_ID"),
             pve_token_secret=_required(env, "PVE_TOKEN_SECRET"),
             pve_ca_file=_required(env, "PVE_CA_FILE"),

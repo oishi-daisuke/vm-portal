@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from tests.fakes import ORIGIN, FakePve, settings_for
+from tests.fakes import ORIGIN, FakePve, fake_uuid, settings_for
 from vm_portal import auth
 from vm_portal.app import create_app
 from vm_portal.db import Database
@@ -28,10 +28,10 @@ def db(tmp_path, password_hash):
     database.add_user("alice", password_hash, a, ["step1-operator"])
     database.add_user("bob", password_hash, b, ["step1-operator"])
     database.add_user("norole", password_hash, a, [])
-    database.assign_vm(9001, a)
-    database.assign_vm(9002, b)
-    database.assign_vm(9003, a)
-    database.assign_vm(9004, a)
+    database.assign_vm(9001, a, fake_uuid(9001))
+    database.assign_vm(9002, b, fake_uuid(9002))
+    database.assign_vm(9003, a, fake_uuid(9003))
+    database.assign_vm(9004, a, fake_uuid(9004))
     return database
 
 

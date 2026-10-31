@@ -5,13 +5,12 @@ import yaml
 from fastapi.testclient import TestClient
 
 from tests.conftest import PASSWORD
-from tests.fakes import ORIGIN, FakePve, settings_for
+from tests.fakes import ORIGIN, FakePve, fake_uuid, settings_for
 from vm_portal import admin, auth
 from vm_portal.app import COOKIE, create_app
 from vm_portal.config import REPO_ROOT, ConfigError, Settings
-from vm_portal.db import MAX_FAILED_LOGINS
 from vm_portal.matrix import MatrixError, load_matrix
-from vm_portal.pve import supports
+from vm_portal.pve import VmNotFound, supports, vm_identity
 
 MATRIX = REPO_ROOT / "docs" / "permission-matrix.yaml"
 
@@ -74,6 +73,10 @@ def test_settings_require_https_origin_and_hide_secret():
         Settings.from_env({**env, "PORTAL_ORIGIN": "http://portal"})
     with pytest.raises(ConfigError):
         Settings.from_env({k: v for k, v in env.items() if k != "PVE_CA_FILE"})
+    with pytest.raises(ConfigError):
+        Settings.from_env({**env, "PVE_API_URL": "http://pve:8006"})
+    with pytest.raises(ConfigError):
+        Settings.from_env({**env, "PORTAL_ORIGIN": "https://user:pw@portal"})
 
 
 # PVE のバージョン
@@ -112,7 +115,7 @@ def test_login_failure_is_uniform(client, username, password):
 
 
 def test_login_locks_after_repeated_failures(client):
-    for _ in range(MAX_FAILED_LOGINS):
+    for _ in range(auth.MAX_FAILED_LOGINS):
         client.post("/api/login", json={"username": "alice", "password": "wrong-password"})
     response = client.post("/api/login", json={"username": "alice", "password": PASSWORD})
     assert response.status_code == 401
@@ -179,28 +182,34 @@ def test_audit_log_is_append_only(db):
 
 
 # 管理者用 CLI
+def fake_config(vmid):
+    return {"smbios1": f"uuid={fake_uuid(vmid)}", "tags": "customer"}
+
+
 def test_admin_cli_registers_and_audits(db, monkeypatch):
     matrix = load_matrix(MATRIX)
-    admin.run(["tenant-add", "tenant-c"], db, matrix)
+    monkeypatch.setenv("PORTAL_ADMIN_ACTOR", "operator1")
+    admin.run(["tenant-add", "tenant-c"], db, matrix, fake_config)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "a-long-enough-password")
-    admin.run(["user-add", "carol", "--tenant", "tenant-c", "--role", "step1-operator"], db, matrix)
-    admin.run(["vm-assign", "9010", "--tenant", "tenant-c"], db, matrix)
+    admin.run(["user-add", "carol", "--tenant", "tenant-c", "--role", "step1-operator"], db, matrix, fake_config)
+    admin.run(["vm-assign", "9010", "--tenant", "tenant-c"], db, matrix, fake_config)
     user = db.user_by_name("carol")
     assert user.roles == {"step1-operator"}
-    assert db.owns_vm(user.tenant_id, 9010)
-    assert db.audit_entries()[-1]["action"] == "vm-assign"
-    admin.run(["vm-unassign", "9010"], db, matrix)
-    assert not db.owns_vm(user.tenant_id, 9010)
+    assert db.owned_vm_uuid(user.tenant_id, 9010) == fake_uuid(9010)
+    entry = db.audit_entries()[-1]
+    assert (entry["action"], entry["actor"], entry["tenant"]) == ("vm-assign", "cli:operator1", "tenant-c")
+    admin.run(["vm-unassign", "9010"], db, matrix, fake_config)
+    assert db.owned_vm_uuid(user.tenant_id, 9010) is None
 
 
 def test_admin_cli_deletes_user_and_empty_tenant(db):
     matrix = load_matrix(MATRIX)
     # VM や利用者が残るテナントは削除できない
-    with pytest.raises(sqlite3.IntegrityError):
-        admin.run(["tenant-delete", "tenant-b"], db, matrix)
-    admin.run(["user-delete", "bob"], db, matrix)
-    admin.run(["vm-unassign", "9002"], db, matrix)
-    admin.run(["tenant-delete", "tenant-b"], db, matrix)
+    with pytest.raises(SystemExit):
+        admin.run(["tenant-delete", "tenant-b"], db, matrix, fake_config)
+    admin.run(["user-delete", "bob"], db, matrix, fake_config)
+    admin.run(["vm-unassign", "9002"], db, matrix, fake_config)
+    admin.run(["tenant-delete", "tenant-b"], db, matrix, fake_config)
     assert db.user_by_name("bob") is None
     assert db.tenant_id("tenant-b") is None
 
@@ -209,8 +218,48 @@ def test_admin_cli_rejects_unknown_role_and_short_password(db, monkeypatch):
     matrix = load_matrix(MATRIX)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "a-long-enough-password")
     with pytest.raises(SystemExit):
-        admin.run(["user-add", "x", "--tenant", "tenant-a", "--role", "root"], db, matrix)
+        admin.run(["user-add", "x", "--tenant", "tenant-a", "--role", "root"], db, matrix, fake_config)
     monkeypatch.setattr(admin, "_read_password", lambda _stdin: "short")
     with pytest.raises(SystemExit):
-        admin.run(["user-add", "x", "--tenant", "tenant-a"], db, matrix)
+        admin.run(["user-add", "x", "--tenant", "tenant-a"], db, matrix, fake_config)
     assert db.user_by_name("x") is None
+
+
+@pytest.mark.parametrize("command", [
+    ["user-disable", "alicee"], ["user-enable", "alicee"], ["user-delete", "nobody"],
+    ["vm-unassign", "123456"], ["tenant-delete", "none"],
+])
+def test_admin_cli_fails_without_target(db, command):
+    before = len(db.audit_entries())
+    with pytest.raises(SystemExit):
+        admin.run(command, db, load_matrix(MATRIX), fake_config)
+    assert len(db.audit_entries()) == before
+
+
+def test_admin_cli_refuses_infrastructure_vm_and_missing_vm(db):
+    matrix = load_matrix(MATRIX)
+
+    def infra(_vmid):
+        return {"smbios1": "uuid=abc", "tags": "other;vm-portal-infra"}
+
+    def missing(vmid):
+        raise VmNotFound(vmid)
+
+    def no_uuid(_vmid):
+        return {"tags": "customer"}
+
+    for read_config in (infra, missing, no_uuid):
+        with pytest.raises(SystemExit):
+            admin.run(["vm-assign", "9010", "--tenant", "tenant-a"], db, matrix, read_config)
+    assert db.owned_vm_uuid(db.tenant_id("tenant-a"), 9010) is None
+
+
+# VM の固有値
+@pytest.mark.parametrize("config,expected", [
+    ({"smbios1": "uuid=ABC-123"}, "abc-123"),
+    ({"smbios1": "base64=1,uuid=abc-123,family=x"}, "abc-123"),
+    ({"smbios1": "family=uuid=abc"}, None),
+    ({}, None),
+])
+def test_vm_identity(config, expected):
+    assert vm_identity(config) == expected

@@ -13,6 +13,7 @@
 
 - 場所: `src/vm_portal/static/novnc/vendor/pako/`
 - 入手元: https://github.com/nodeca/pako
+- 著作権: Copyright (C) 2014-2016 by Vitaly Puzrin
 - ライセンス: MIT。本文は同じ場所の `LICENSE` にあります
 
 ## 参考にした設計

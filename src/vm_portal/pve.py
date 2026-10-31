@@ -1,4 +1,5 @@
 """PVE API のクライアント。呼び出す API は権限マトリクスにあるものに限る。"""
+import re
 import ssl
 from urllib.parse import urlencode
 
@@ -16,6 +17,12 @@ class PveError(Exception):
 
 class VmNotFound(Exception):
     """PVE に VM がない。"""
+
+
+def vm_identity(config):
+    """VM の設定から固有値を取り出す。VM ID と違い、VM を作り直すと変わる。"""
+    match = re.search(r"(?:^|,)uuid=([0-9a-fA-F-]+)", str(config.get("smbios1", "")))
+    return match.group(1).lower() if match else None
 
 
 def _version_tuple(version):
@@ -74,6 +81,10 @@ class PveClient:
             if vm.get("vmid") == vmid:
                 return vm["node"]
         raise VmNotFound(vmid)
+
+    async def vm_config(self, vmid, node=None):
+        node = node or await self._node_of(vmid)
+        return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/config")
 
     async def vm_status(self, vmid):
         node = await self._node_of(vmid)

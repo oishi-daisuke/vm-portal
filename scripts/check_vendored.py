@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""同梱ファイルが記録と一致することを検査し、SBOM に統合する。"""
+"""同梱ファイルが記録と一致し、基準に合うことを検査して、SBOM に統合する。"""
 import argparse
 import hashlib
 import json
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "sbom" / "vendored.json"
+from check_dependencies import license_ok
+
+DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+STATIC = "src/vm_portal/static"
+# 同梱の記録がなくてもよい、このプロジェクト自身のファイル
+OWN_STATIC_FILES = {"app.js", "console.html", "console.js", "index.html", "style.css"}
 
 
 def tree_hash(path):
@@ -21,6 +25,30 @@ def tree_hash(path):
     return digest.hexdigest()
 
 
+def check(root):
+    """(エラーの一覧, 記録された同梱物) を返す。"""
+    components = json.loads((root / "sbom" / "vendored.json").read_text(encoding="utf-8"))["components"]
+    errors = []
+    if not components:
+        errors.append("同梱ファイルの記録が空です")
+    recorded = []
+    for component in components:
+        name = component["name"]
+        path = root / component["path"]
+        recorded.append(path)
+        if not path.is_dir() or tree_hash(path) != component["sha256"]:
+            errors.append(f"同梱ファイルが記録と異なります: {name}")
+        if not license_ok({"expression": component["license"]}):
+            errors.append(f"ライセンスが基準外です: {name} {component['license']}")
+    static = root / STATIC
+    for file in (p for p in static.rglob("*") if p.is_file()):
+        if file.parent == static and file.name in OWN_STATIC_FILES:
+            continue
+        if not any(path in file.parents for path in recorded):
+            errors.append(f"記録のないファイルがあります: {file.relative_to(root).as_posix()}")
+    return errors, components
+
+
 def merge(components, sbom_path):
     sbom = json.loads(Path(sbom_path).read_text(encoding="utf-8"))
     for component in components:
@@ -28,7 +56,7 @@ def merge(components, sbom_path):
             "type": "library",
             "name": component["name"],
             "version": component["version"],
-            "licenses": [{"license": {"id": component["license"]}}],
+            "licenses": [{"expression": component["license"]}],
             "hashes": [{"alg": "SHA-256", "content": component["sha256"]}],
             "externalReferences": [{"type": "vcs", "url": component["upstream"]}],
         })
@@ -38,13 +66,9 @@ def merge(components, sbom_path):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--merge", help="同梱ファイルを追記する SBOM")
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="検査するリポジトリ")
     args = parser.parse_args()
-    components = json.loads(MANIFEST.read_text(encoding="utf-8"))["components"]
-    errors = [
-        f"同梱ファイルが記録と異なります: {component['name']}"
-        for component in components
-        if tree_hash(ROOT / component["path"]) != component["sha256"]
-    ]
+    errors, components = check(args.root)
     for error in errors:
         print(f"NG: {error}")
     if errors:

@@ -13,9 +13,7 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   tenant_id INTEGER NOT NULL REFERENCES tenants(id),
-  enabled INTEGER NOT NULL DEFAULT 1,
-  failed_logins INTEGER NOT NULL DEFAULT 0,
-  locked_until REAL NOT NULL DEFAULT 0
+  enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS user_roles (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -24,7 +22,8 @@ CREATE TABLE IF NOT EXISTS user_roles (
 );
 CREATE TABLE IF NOT EXISTS vm_ownership (
   vmid INTEGER PRIMARY KEY,
-  tenant_id INTEGER NOT NULL REFERENCES tenants(id)
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  vm_uuid TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
@@ -47,9 +46,6 @@ CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log
 BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END;
 """
 
-MAX_FAILED_LOGINS = 5
-LOCK_SECONDS = 300
-
 
 @dataclass(frozen=True)
 class User:
@@ -59,7 +55,6 @@ class User:
     tenant_id: int
     tenant: str
     enabled: bool
-    locked_until: float
     roles: frozenset[str]
 
 
@@ -81,6 +76,15 @@ class Database:
         try:
             with conn:
                 return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+
+    def _change(self, sql, params=()):
+        """変更した行数を返す。"""
+        conn = self._connect()
+        try:
+            with conn:
+                return conn.execute(sql, params).rowcount
         finally:
             conn.close()
 
@@ -108,29 +112,32 @@ class Database:
             conn.close()
 
     def delete_user(self, username):
-        self._execute("DELETE FROM users WHERE username = ?", (username,))
+        return self._change("DELETE FROM users WHERE username = ?", (username,))
 
     def delete_tenant(self, name):
-        self._execute("DELETE FROM tenants WHERE name = ?", (name,))
+        return self._change("DELETE FROM tenants WHERE name = ?", (name,))
 
     def set_user_enabled(self, username, enabled):
-        self._execute("UPDATE users SET enabled = ? WHERE username = ?", (int(enabled), username))
+        changed = self._change("UPDATE users SET enabled = ? WHERE username = ?", (int(enabled), username))
         if not enabled:
             self._execute(
                 "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)",
                 (username,),
             )
+        return changed
 
     def _user(self, where, value):
+        # 利用者の有無で DB の操作回数が変わらないよう、1 回の問い合わせで取得する
         rows = self._execute(
-            "SELECT u.*, t.name AS tenant FROM users u JOIN tenants t ON t.id = u.tenant_id "
+            "SELECT u.*, t.name AS tenant, "
+            "(SELECT group_concat(role, char(31)) FROM user_roles r WHERE r.user_id = u.id) AS roles "
+            "FROM users u JOIN tenants t ON t.id = u.tenant_id "
             f"WHERE {where} = ?",
             (value,),
         )
         if not rows:
             return None
         row = rows[0]
-        roles = self._execute("SELECT role FROM user_roles WHERE user_id = ?", (row["id"],))
         return User(
             id=row["id"],
             username=row["username"],
@@ -138,27 +145,11 @@ class Database:
             tenant_id=row["tenant_id"],
             tenant=row["tenant"],
             enabled=bool(row["enabled"]),
-            locked_until=row["locked_until"],
-            roles=frozenset(r["role"] for r in roles),
+            roles=frozenset(row["roles"].split("\x1f")) if row["roles"] else frozenset(),
         )
 
     def user_by_name(self, username):
         return self._user("u.username", username)
-
-    def record_login_failure(self, user_id):
-        self._execute(
-            "UPDATE users SET failed_logins = failed_logins + 1 WHERE id = ?", (user_id,)
-        )
-        self._execute(
-            "UPDATE users SET locked_until = ?, failed_logins = 0 "
-            "WHERE id = ? AND failed_logins >= ?",
-            (time.time() + LOCK_SECONDS, user_id, MAX_FAILED_LOGINS),
-        )
-
-    def record_login_success(self, user_id):
-        self._execute(
-            "UPDATE users SET failed_logins = 0, locked_until = 0 WHERE id = ?", (user_id,)
-        )
 
     # セッション
     def add_session(self, token_hash, user_id, expires_at):
@@ -181,21 +172,26 @@ class Database:
         self._execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
     # 所有権
-    def assign_vm(self, vmid, tenant_id):
-        self._execute("INSERT INTO vm_ownership (vmid, tenant_id) VALUES (?, ?)", (vmid, tenant_id))
+    def assign_vm(self, vmid, tenant_id, vm_uuid):
+        self._execute(
+            "INSERT INTO vm_ownership (vmid, tenant_id, vm_uuid) VALUES (?, ?, ?)",
+            (vmid, tenant_id, vm_uuid),
+        )
 
     def unassign_vm(self, vmid):
-        self._execute("DELETE FROM vm_ownership WHERE vmid = ?", (vmid,))
+        return self._change("DELETE FROM vm_ownership WHERE vmid = ?", (vmid,))
 
-    def owned_vmids(self, tenant_id):
-        rows = self._execute("SELECT vmid FROM vm_ownership WHERE tenant_id = ?", (tenant_id,))
-        return {row["vmid"] for row in rows}
+    def owned_vms(self, tenant_id):
+        """{VM ID: 登録時の固有値} を返す。"""
+        rows = self._execute("SELECT vmid, vm_uuid FROM vm_ownership WHERE tenant_id = ?", (tenant_id,))
+        return {row["vmid"]: row["vm_uuid"] for row in rows}
 
-    def owns_vm(self, tenant_id, vmid):
+    def owned_vm_uuid(self, tenant_id, vmid):
+        """テナントが所有する VM の固有値を返す。所有していなければ None を返す。"""
         rows = self._execute(
-            "SELECT 1 FROM vm_ownership WHERE tenant_id = ? AND vmid = ?", (tenant_id, vmid)
+            "SELECT vm_uuid FROM vm_ownership WHERE tenant_id = ? AND vmid = ?", (tenant_id, vmid)
         )
-        return bool(rows)
+        return rows[0]["vm_uuid"] if rows else None
 
     # 監査ログ
     def audit(self, actor, action, result, tenant=None, target=None, source_ip=None):

@@ -1,7 +1,9 @@
 """HTTP API。経路は secured() でのみ登録し、既定で拒否する。"""
 import asyncio
 import contextlib
+import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +32,7 @@ from .console import (
 )
 from .db import Database, User
 from .matrix import load_matrix
-from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports
+from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports, vm_identity
 
 COOKIE = "__Host-vm_portal_session"
 CONSOLE_PATH = "/ws/console/"
@@ -38,6 +40,7 @@ PUBLIC = "public"  # 認証なしで呼べる経路
 SESSION = "session"  # ログインだけを要求する経路
 STATIC_DIR = Path(__file__).parent / "static"
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
+MAX_BODY_BYTES = 16 * 1024
 
 
 class ApiError(HTTPException):
@@ -140,19 +143,33 @@ def _login_response(state, user):
 
 
 @routes.secured("POST", "/api/login", PUBLIC)
-def login(body: LoginRequest, request: Request):
-    # scrypt に時間がかかるため、同期関数としてスレッドプールで実行する。
+async def login(body: LoginRequest, request: Request):
     state = request.app.state
     ip = client_ip(request)
+    guard = state.login_guard
+    verdict = guard.admit(body.username, ip)
+    if verdict == auth.LIMITED:
+        raise ApiError(429, "too_many_requests")
     user = state.db.user_by_name(body.username)
-    valid = auth.verify_password(body.password, user.password_hash if user else auth.DUMMY_HASH)
-    if user is not None and valid and user.enabled and user.locked_until <= time.time():
-        state.db.record_login_success(user.id)
+    valid = False
+    if verdict == auth.ADMIT:
+        try:
+            # scrypt は専用のスレッドで実行し、認可の処理と資源を奪い合わないようにする
+            valid = await asyncio.get_running_loop().run_in_executor(
+                state.password_pool, auth.verify_password, body.password,
+                user.password_hash if user else auth.DUMMY_HASH,
+            )
+        finally:
+            guard.finished()
+    if user is not None and valid and user.enabled:
+        guard.succeeded(body.username, ip)
         state.db.audit(user.username, "login", "ok", tenant=user.tenant, source_ip=ip)
+        # 同じブラウザの古いセッションは引き継がない
+        if old_token := request.cookies.get(COOKIE):
+            state.db.delete_session(auth.token_hash(old_token))
         return _login_response(state, user)
-    if user is not None:
-        state.db.record_login_failure(user.id)
-    state.db.audit(body.username, "login", "failed", source_ip=ip)
+    # パスワードの入力間違いが残らないよう、未登録の利用者名は記録しない
+    state.db.audit(user.username if user else "unknown", "login", "failed", source_ip=ip)
     raise ApiError(401, "invalid_credentials")
 
 
@@ -179,7 +196,7 @@ def me(request: Request):
 def _own_vm_or_404(request, vmid):
     """他テナントの VM と存在しない VM を区別させない。PVE へ問い合わせる前に確認する。"""
     actor = request.state.actor
-    if not request.app.state.db.owns_vm(actor.user.tenant_id, vmid):
+    if request.app.state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is None:
         request.app.state.db.audit(
             actor.user.username, "vm.access", "not_found", tenant=actor.user.tenant,
             target=f"vm:{vmid}", source_ip=client_ip(request),
@@ -188,23 +205,41 @@ def _own_vm_or_404(request, vmid):
     return actor
 
 
+async def _verify_identity(state, tenant_id, vmid):
+    """VM ID が再利用された別の VM なら、存在しないものとして扱う。"""
+    config = await state.pve.vm_config(vmid)
+    if vm_identity(config) != state.db.owned_vm_uuid(tenant_id, vmid):
+        raise VmNotFound(vmid)
+
+
 @routes.secured("GET", "/api/vms", "vm.list")
 async def list_vms(request: Request):
     actor = request.state.actor
     state = request.app.state
-    owned = state.db.owned_vmids(actor.user.tenant_id)
+    owned = state.db.owned_vms(actor.user.tenant_id)
     vms = [vm for vm in await state.pve.list_vms() if vm.get("vmid") in owned]
-    return [
-        {"vmid": vm["vmid"], "name": str(vm.get("name", "")), "status": _public_status(vm.get("status"))}
-        for vm in sorted(vms, key=lambda vm: vm["vmid"])
-    ]
+    configs = await asyncio.gather(
+        *(state.pve.vm_config(vm["vmid"], node=vm["node"]) for vm in vms), return_exceptions=True,
+    )
+    result = []
+    for vm, config in zip(vms, configs):
+        # 設定を読めない VM と固有値が違う VM は見せない
+        if isinstance(config, PveError) or vm_identity(config) != owned[vm["vmid"]]:
+            continue
+        # /cluster/resources の name は VM ID の再利用直後に前の VM の名前になるため使わない
+        result.append({
+            "vmid": vm["vmid"], "name": str(config.get("name", "")), "status": _public_status(vm.get("status")),
+        })
+    return sorted(result, key=lambda vm: vm["vmid"])
 
 
 @routes.secured("GET", "/api/vms/{vmid}", "vm.status")
 async def vm_status(vmid: VmId, request: Request):
-    _own_vm_or_404(request, vmid)
+    actor = _own_vm_or_404(request, vmid)
+    state = request.app.state
     try:
-        status = await request.app.state.pve.vm_status(vmid)
+        await _verify_identity(state, actor.user.tenant_id, vmid)
+        status = await state.pve.vm_status(vmid)
     except VmNotFound:
         raise ApiError(404, "not_found") from None
     return {"status": _public_status(status.get("status")), "uptime": int(status.get("uptime", 0))}
@@ -214,18 +249,25 @@ async def vm_status(vmid: VmId, request: Request):
 async def vm_power(vmid: VmId, body: PowerRequest, request: Request):
     actor = _own_vm_or_404(request, vmid)
     state = request.app.state
+
+    def audit(result):
+        state.db.audit(
+            actor.user.username, f"vm.power.{body.action}", result, tenant=actor.user.tenant,
+            target=f"vm:{vmid}", source_ip=client_ip(request),
+        )
+
+    # 記録できなければ操作しない
+    audit("requested")
     result = "failed"
     try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
         await state.pve.power(vmid, body.action)
         result = "accepted"
     except VmNotFound:
         result = "not_found"
         raise ApiError(404, "not_found") from None
     finally:
-        state.db.audit(
-            actor.user.username, f"vm.power.{body.action}", result, tenant=actor.user.tenant,
-            target=f"vm:{vmid}", source_ip=client_ip(request),
-        )
+        audit(result)
     return {"accepted": True}
 
 
@@ -234,12 +276,15 @@ async def vm_console(vmid: VmId, request: Request):
     actor = _own_vm_or_404(request, vmid)
     state = request.app.state
     try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
         status = await state.pve.vm_status(vmid)
     except VmNotFound:
         raise ApiError(404, "not_found") from None
     if status.get("status") != "running":
         raise ApiError(409, "not_running")
     token = state.console_grants.issue(actor.session_hash, vmid)
+    if token is None:
+        raise ApiError(429, "too_many_requests")
     state.db.audit(
         actor.user.username, "vm.console.grant", "ok", tenant=actor.user.tenant,
         target=f"vm:{vmid}", source_ip=client_ip(request),
@@ -251,7 +296,7 @@ def _console_allowed(state, actor, vmid):
     return (
         actor is not None
         and "vm.console" in actor.capabilities
-        and state.db.owns_vm(actor.user.tenant_id, vmid)
+        and state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is not None
     )
 
 
@@ -261,29 +306,44 @@ async def _serve_console(websocket):
     grant = state.console_grants.redeem(path.removeprefix(CONSOLE_PATH)) if path.startswith(CONSOLE_PATH) else None
     actor = session_actor(state, websocket.cookies)
     ip = websocket.client.host if websocket.client else None
+    if actor is None:
+        # 匿名の接続で監査ログを増やされないよう、記録せずに拒否する
+        await websocket.close(code=1008)
+        return
+    connections = state.console_connections
     if (
         grant is None
         or websocket.headers.get("origin") != state.settings.origin
-        or actor is None
         or actor.session_hash != grant.session_hash
         or not _console_allowed(state, actor, grant.vmid)
+        or connections.get(actor.user.id, 0) >= state.settings.console_max_connections
     ):
         state.db.audit(
-            actor.user.username if actor else "anonymous", "vm.console.connect", "denied",
-            tenant=actor.user.tenant if actor else None,
+            actor.user.username, "vm.console.connect", "denied", tenant=actor.user.tenant,
             target=f"vm:{grant.vmid}" if grant else None, source_ip=ip,
         )
         await websocket.close(code=1008)
         return
 
-    def audit(result):
+    def audit(result, action="vm.console.connect"):
         state.db.audit(
-            actor.user.username, "vm.console.connect", result, tenant=actor.user.tenant,
+            actor.user.username, action, result, tenant=actor.user.tenant,
             target=f"vm:{grant.vmid}", source_ip=ip,
         )
 
+    connections[actor.user.id] = connections.get(actor.user.id, 0) + 1
+    try:
+        await _relay_console(state, websocket, actor, grant, audit)
+    finally:
+        connections[actor.user.id] -= 1
+        if connections[actor.user.id] <= 0:
+            del connections[actor.user.id]
+
+
+async def _relay_console(state, websocket, actor, grant, audit):
     upstream = None
     try:
+        await _verify_identity(state, actor.user.tenant_id, grant.vmid)
         ticket, upstream = await state.pve.open_console(grant.vmid)
         upstream_stream = ByteStream(upstream.recv, upstream.send)
         await asyncio.wait_for(authenticate_upstream(upstream_stream, ticket), HANDSHAKE_SECONDS)
@@ -294,12 +354,14 @@ async def _serve_console(websocket):
             await upstream.close()
         return
 
+    connected = False
     try:
         subprotocols = websocket.scope.get("subprotocols", [])
         await websocket.accept(subprotocol="binary" if "binary" in subprotocols else None)
         browser_stream = ByteStream(websocket.receive_bytes, websocket.send_bytes)
         await asyncio.wait_for(greet_browser(browser_stream), HANDSHAKE_SECONDS)
         audit("ok")
+        connected = True
 
         def still_allowed():
             return _console_allowed(state, session_actor(state, websocket.cookies), grant.vmid)
@@ -310,11 +372,43 @@ async def _serve_console(websocket):
             state.settings.console_max_seconds, still_allowed, state.settings.console_recheck_seconds,
         )
     except (RfbError, TimeoutError, WebSocketDisconnect, KeyError):
-        pass  # ブラウザ側の切断や不正な通信。上流を閉じて終える
+        # ブラウザ側の切断や不正な通信。上流を閉じて終える
+        if not connected:
+            audit("failed")
     finally:
         await upstream.close()
         with contextlib.suppress(RuntimeError):
             await websocket.close()
+        if connected:
+            audit("ok", action="vm.console.disconnect")
+
+
+class BodyLimit:
+    """上限を超える本文を、メモリへ読み込む前に拒否する。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        length = dict(scope["headers"]).get(b"content-length", b"0")
+        if not length.isdigit() or int(length) > MAX_BODY_BYTES:
+            await JSONResponse({"error": "too_large"}, status_code=413)(scope, receive, send)
+            return
+        received = 0
+
+        async def limited_receive():
+            # Content-Length のないチャンク転送は、読みながら数える
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_BODY_BYTES:
+                raise ApiError(413, "too_large")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 class WebSocketGateway:
@@ -355,6 +449,7 @@ def create_app(settings=None, pve=None, db=None):
             raise RuntimeError(f"PVE {matrix.pve_minimum} 以降が必要です（接続先: {version}）")
         yield
         await client.aclose()
+        app.state.password_pool.shutdown(wait=False)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
@@ -362,8 +457,12 @@ def create_app(settings=None, pve=None, db=None):
     app.state.pve = client
     app.state.db = db or Database(settings.db_path)
     app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
+    app.state.console_connections = {}
+    app.state.login_guard = auth.LoginGuard()
+    app.state.password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
     app.include_router(routes.router)
     app.add_middleware(WebSocketGateway)
+    app.add_middleware(BodyLimit)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -390,6 +489,18 @@ def create_app(settings=None, pve=None, db=None):
     @app.exception_handler(PveError)
     async def pve_error(_request, _error):
         return JSONResponse({"error": "upstream_unavailable"}, status_code=502)
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_error(_request, _error):
+        return JSONResponse({"error": "unavailable"}, status_code=503)
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(_request, _error):
+        # ミドルウェアの外で応答するため、ここでもヘッダーを付ける
+        response = JSONResponse({"error": "internal_error"}, status_code=500)
+        response.headers["Cache-Control"] = "no-store"
+        _security_headers(response, settings)
+        return response
 
     if STATIC_DIR.is_dir():
         app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
