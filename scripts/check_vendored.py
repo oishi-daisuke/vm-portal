@@ -13,9 +13,11 @@ MANIFEST = ROOT / "sbom" / "vendored.json"
 def tree_hash(path):
     """相対パスと内容から、ディレクトリ全体のハッシュを求める。"""
     digest = hashlib.sha256()
-    for file in sorted(p for p in path.rglob("*") if p.is_file()):
-        digest.update(file.relative_to(path).as_posix().encode() + b"\0")
-        digest.update(hashlib.sha256(file.read_bytes()).digest())
+    # OS によって並び順が変わらないよう、パスの文字列で並べる
+    files = {file.relative_to(path).as_posix(): file for file in path.rglob("*") if file.is_file()}
+    for name in sorted(files):
+        digest.update(name.encode() + b"\0")
+        digest.update(hashlib.sha256(files[name].read_bytes()).digest())
     return digest.hexdigest()
 
 
