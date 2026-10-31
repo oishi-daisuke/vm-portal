@@ -1,5 +1,6 @@
 """実 PVE でステップ3のトークンの権限の範囲を確認する。"""
 import asyncio
+import secrets
 import time
 
 import pytest
@@ -181,3 +182,76 @@ def test_vm_delete_leaves_backups_behind(env, pve_factory):
     finally:
         for item in backups_of(env, pve_factory, vmid, node):
             wait_task(pve_factory, node, run(lambda pve: pve.delete_volume(node, item["volid"]), pve_factory))
+
+
+def vm_status_of(pve_factory, vmid):
+    return run(lambda pve: pve.vm_status(vmid), pve_factory).get("status")
+
+
+def wait_status(pve_factory, vmid, wanted, seconds=180):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if vm_status_of(pve_factory, vmid) == wanted:
+            return
+        time.sleep(2)
+    pytest.fail(f"VM が {wanted} になりません")
+
+
+def test_ha_and_affinity_with_separate_tokens(env, pve_factory, ha_factory):
+    free = free_test_vmids(env)
+    first, second = free[0], free[1]
+    node = env["PORTAL_VM_NODES"].split(",")[0]
+    storage = env["PORTAL_VM_STORAGE"]
+    rule_id = f"vp{secrets.token_hex(8)}"
+
+    def create(vmid):
+        params = {"vmid": vmid, "name": f"contract-ha-{vmid}", "memory": 256, "ostype": "other", "scsi0": f"{storage}:1,format=qcow2"}
+        wait_task(pve_factory, node, run(lambda pve: pve.create_vm(node, params), pve_factory))
+
+    def rule_of():
+        rules = run(lambda ha: ha._request("GET", "/cluster/ha/rules", params={"type": "resource-affinity"}), ha_factory)
+        return next((rule for rule in rules if rule["rule"] == rule_id), None)
+
+    create(first)
+    create(second)
+    try:
+        # 有効にしても、停止中の VM は起動しない
+        run(lambda ha: ha.enable_ha(first, "stopped"), ha_factory)
+        run(lambda ha: ha.enable_ha(second, "stopped"), ha_factory)
+        assert {first, second} <= run(lambda ha: ha.ha_vmids(), ha_factory)
+        time.sleep(15)
+        assert vm_status_of(pve_factory, first) == "stopped"
+
+        # ルールの作成と更新
+        run(lambda ha: ha.create_rule(rule_id, "negative", [first, second]), ha_factory)
+        assert rule_id in run(lambda ha: ha.affinity_rule_ids(), ha_factory)
+        assert rule_of()["affinity"] == "negative"
+        run(lambda ha: ha.update_rule(rule_id, "positive", [first, second]), ha_factory)
+        assert rule_of()["affinity"] == "positive"
+
+        # HA 有効な VM の電源操作は、VM 用のトークンのままで動く
+        run(lambda pve: pve.power(first, "start"), pve_factory)
+        wait_status(pve_factory, first, "running")
+        run(lambda pve: pve.power(first, "stop"), pve_factory)
+        wait_status(pve_factory, first, "stopped")
+
+        # purge で VM をルールから外す。残り 1 台のルールは無効のまま残るため、ポータルが消す
+        second_node = run(lambda pve: pve.node_of(second), pve_factory)
+        wait_task(pve_factory, second_node, run(lambda pve: pve.delete_vm(second, second_node), pve_factory))
+        assert second not in run(lambda ha: ha.ha_vmids(), ha_factory)
+        assert rule_of()["resources"] == f"vm:{first}"
+        run(lambda ha: ha.delete_rule(rule_id), ha_factory)
+        assert rule_id not in run(lambda ha: ha.affinity_rule_ids(), ha_factory)
+        run(lambda ha: ha.disable_ha(first), ha_factory)
+        assert first not in run(lambda ha: ha.ha_vmids(), ha_factory)
+    finally:
+        if rule_of():
+            run(lambda ha: ha.delete_rule(rule_id), ha_factory)
+        for vmid in (first, second):
+            if vmid in run(lambda ha: ha.ha_vmids(), ha_factory):
+                run(lambda ha: ha.disable_ha(vmid), ha_factory)
+            if vmid in run(lambda pve: pve.all_vmids(), pve_factory):
+                ssh(env, env["PVE_SSH_TARGET"], f"pvesh create /nodes/$(pvesh get /cluster/resources --type vm --output-format json | python3 -c \"import json,sys; print([v['node'] for v in json.load(sys.stdin) if v['vmid']=={vmid}][0])\")/qemu/{vmid}/status/stop >/dev/null 2>&1 || true")
+                time.sleep(3)
+                current = run(lambda pve: pve.node_of(vmid), pve_factory)
+                wait_task(pve_factory, current, run(lambda pve: pve.delete_vm(vmid, current), pve_factory))

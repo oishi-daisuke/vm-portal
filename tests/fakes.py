@@ -9,7 +9,7 @@ import httpx
 from vm_portal.config import Settings
 from vm_portal.console import CONSOLE_NAME, RFB_VERSION, vnc_response
 from vm_portal.matrix import load_matrix
-from vm_portal.pve import PveClient
+from vm_portal.pve import PveClient, PveHaClient
 
 # 応答に現れてはならない値
 SECRET_NODE = "secret-node-1"
@@ -28,6 +28,7 @@ STEP3_VM_PATHS = {
     "/api/vms/{vmid}/backups",
     "/api/vms/{vmid}/backups/{backup_id}",
     "/api/vms/{vmid}/backups/{backup_id}/restore",
+    "/api/vms/{vmid}/ha",
 }
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
@@ -115,6 +116,15 @@ class FakePve:
         self.delete_task_fails = False
         self.task_unreachable = False
         self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
+        self.ha_resources = {}
+        # 管理者が作ったルール。利用者に見せない
+        self.ha_rules = {
+            "admin-node": {"rule": "admin-node", "type": "node-affinity", "nodes": SECRET_NODE, "resources": "vm:9002"},
+            "admin-group": {"rule": "admin-group", "type": "resource-affinity", "affinity": "negative", "resources": "vm:9002,vm:9003"},
+        }
+        self.ha_fail = False
+        self.ha_times_out = False
+        self.ha_held = {"Sys.Audit": 0, "Sys.Console": 0}
         self.snapshots = {}
         self.backups = []
         self.backup_extra_volume = False
@@ -145,6 +155,9 @@ class FakePve:
         self.calls.append((request.method, path, request.url.query.decode(), request.content))
         if self.fail:
             return httpx.Response(500, json={"errors": f"internal failure on {SECRET_NODE}"})
+        # 実機と同じく、VM 用のトークンは HA の API を呼べない
+        if path.startswith("/cluster/ha"):
+            return httpx.Response(403, json={"data": None})
         if path == "/version":
             return httpx.Response(200, json={"data": {"version": self.version}})
         if path == "/cluster/resources":
@@ -163,6 +176,7 @@ class FakePve:
         if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
             if not self.delete_task_fails:
                 self.vms.pop(int(parts[3]), None)
+                self._purge_ha(int(parts[3]))
             if self.delete_times_out:
                 raise httpx.ReadTimeout("timeout")
             return httpx.Response(200, json={"data": DELETE_UPID})
@@ -195,6 +209,68 @@ class FakePve:
                 "upid": SECRET_UPID, "cert": "cert",
             }})
         return httpx.Response(404, json={"data": None})
+
+    def _purge_ha(self, vmid):
+        """PVE の purge と同じく、リソースとルールから外す。1 台になったルールは無効のまま残す。"""
+        sid = f"vm:{vmid}"
+        self.ha_resources.pop(sid, None)
+        for rule in self.ha_rules.values():
+            members = [item for item in rule["resources"].split(",") if item != sid]
+            rule["resources"] = ",".join(members)
+
+    def handle_ha(self, request):
+        """portal-ha トークンの窓口。実機と同じく、HA の API と自分の権限しか呼べない。"""
+        path = request.url.path.removeprefix("/api2/json")
+        self.calls.append((request.method, path, request.url.query.decode(), request.content))
+        if path == "/access/permissions":
+            return httpx.Response(200, json={"data": {"/": self.ha_held}})
+        if not path.startswith("/cluster/ha"):
+            return httpx.Response(403, json={"data": None})
+        if self.ha_fail:
+            return httpx.Response(500, json={"errors": f"internal failure on {SECRET_NODE}"})
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        if self.ha_times_out and request.method != "GET":
+            raise httpx.ReadTimeout("timeout")
+        parts = path.strip("/").split("/")
+        if parts[2] == "resources":
+            return self._ha_resource(request.method, parts[3:], params)
+        return self._ha_rule(request, parts[3:], params)
+
+    def _ha_resource(self, method, rest, params):
+        if method == "GET":
+            items = [
+                {"sid": sid, "state": state, "node": SECRET_NODE, "group": "secret-group", "digest": "secret-digest"}
+                for sid, state in self.ha_resources.items()
+            ]
+            return httpx.Response(200, json={"data": items})
+        if method == "POST":
+            self.ha_resources[params["sid"]] = params["state"]
+        else:
+            self.ha_resources.pop(rest[0], None)
+            self._purge_ha(int(rest[0].split(":")[1]))
+        return httpx.Response(200, json={"data": None})
+
+    def _ha_rule(self, request, rest, params):
+        if request.method == "GET":
+            wanted = request.url.params.get("type")
+            rules = [
+                {**rule, "digest": "secret-digest", "order": 1} for rule in self.ha_rules.values()
+                if wanted in (None, rule["type"])
+            ]
+            return httpx.Response(200, json={"data": rules})
+        if request.method == "DELETE":
+            self.ha_rules.pop(rest[0], None)
+        elif request.method == "POST":
+            self.ha_rules[params["rule"]] = params
+        else:
+            self.ha_rules[rest[0]] = {"rule": rest[0], **params}
+        return httpx.Response(200, json={"data": None})
+
+    def ha_client(self):
+        return PveHaClient(
+            "https://pve.example.invalid:8006", "svc-ha@pve!portal-ha", "ha-test-secret",
+            transport=httpx.MockTransport(self.handle_ha),
+        )
 
     def _operation(self, apply):
         """タスクを始める操作の共通処理。"""

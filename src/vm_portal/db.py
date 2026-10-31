@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS vm_backups (
   created_at REAL NOT NULL,
   state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS affinity_rules (
+  id TEXT PRIMARY KEY,
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  affinity TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS affinity_rule_vms (
+  rule_id TEXT NOT NULL REFERENCES affinity_rules(id) ON DELETE CASCADE,
+  vmid INTEGER NOT NULL UNIQUE REFERENCES vm_ownership(vmid),
+  PRIMARY KEY (rule_id, vmid)
+);
 CREATE TABLE IF NOT EXISTS iso_catalog (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -700,6 +710,57 @@ class Database:
     def known_backup_volids(self, vmid):
         rows = self._execute("SELECT volid FROM vm_backups WHERE vmid = ? AND volid IS NOT NULL", (vmid,))
         return {row["volid"] for row in rows}
+
+    # アフィニティ。VM ごとに 1 ルールまで（affinity_rule_vms の UNIQUE）
+    def _rule_rows(self, where, value):
+        rows = self._execute(
+            "SELECT r.id, r.tenant_id, r.affinity, m.vmid FROM affinity_rules r "
+            f"JOIN affinity_rule_vms m ON m.rule_id = r.id WHERE {where} = ? ORDER BY r.id, m.vmid",
+            (value,),
+        )
+        rules = {}
+        for row in rows:
+            rule = rules.setdefault(
+                row["id"], {"id": row["id"], "tenant_id": row["tenant_id"], "affinity": row["affinity"], "vmids": []},
+            )
+            rule["vmids"].append(row["vmid"])
+        return list(rules.values())
+
+    def rules(self, tenant_id):
+        return self._rule_rows("r.tenant_id", tenant_id)
+
+    def rule(self, tenant_id, rule_id):
+        found = [rule for rule in self._rule_rows("r.id", rule_id) if rule["tenant_id"] == tenant_id]
+        return found[0] if found else None
+
+    def rule_of_vm(self, vmid):
+        rows = self._execute("SELECT rule_id FROM affinity_rule_vms WHERE vmid = ?", (vmid,))
+        if not rows:
+            return None
+        return self._rule_rows("r.id", rows[0]["rule_id"])[0]
+
+    def save_rule(self, rule_id, tenant_id, affinity, vmids):
+        """ルールを作成するか、内容を置き換える。"""
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO affinity_rules (id, tenant_id, affinity) VALUES (?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET affinity = excluded.affinity",
+                    (rule_id, tenant_id, affinity),
+                )
+                conn.execute("DELETE FROM affinity_rule_vms WHERE rule_id = ?", (rule_id,))
+                conn.executemany(
+                    "INSERT INTO affinity_rule_vms (rule_id, vmid) VALUES (?, ?)", [(rule_id, vmid) for vmid in vmids],
+                )
+        finally:
+            conn.close()
+
+    def delete_rule(self, rule_id):
+        return self._change("DELETE FROM affinity_rules WHERE id = ?", (rule_id,))
+
+    def remove_vm_from_rule(self, vmid):
+        return self._change("DELETE FROM affinity_rule_vms WHERE vmid = ?", (vmid,))
 
     # デスクトップ
     def bind_desktop(self, user_id, vmid):

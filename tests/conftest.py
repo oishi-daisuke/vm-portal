@@ -38,7 +38,7 @@ def db(tmp_path, password_hash):
 
 @pytest.fixture
 def app(tmp_path, fake_pve, db):
-    return create_app(settings_for(tmp_path), pve=fake_pve.client(), db=db)
+    return create_app(settings_for(tmp_path), pve=fake_pve.client(), db=db, pve_ha=fake_pve.ha_client())
 
 
 @pytest.fixture

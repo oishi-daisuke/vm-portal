@@ -12,6 +12,7 @@ POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
 MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
 # 基盤用の VM に付けるタグ。テナントへ渡さない
 INFRA_TAG = "vm-portal-infra"
+RESOURCE_AFFINITY = "resource-affinity"
 SIZE_IN_GIB = {"": 1 / 1024**3, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1, "T": 1024}
 
 
@@ -139,6 +140,34 @@ class PveHaClient(PveHttp):
         """トークンが / に持つ権限を {名前: 継承の有無} で返す。"""
         permissions = await self._request("GET", "/access/permissions", params={"path": "/"})
         return permissions.get("/", {})
+
+    async def ha_vmids(self):
+        """HA が有効な VM の ID を返す。"""
+        resources = await self._request("GET", "/cluster/ha/resources")
+        return {int(item["sid"].split(":")[1]) for item in resources if item.get("sid", "").startswith("vm:")}
+
+    async def enable_ha(self, vmid, state):
+        await self._request("POST", "/cluster/ha/resources", data={"sid": f"vm:{vmid}", "state": state})
+
+    async def disable_ha(self, vmid):
+        await self._request("DELETE", f"/cluster/ha/resources/vm:{vmid}")
+
+    async def affinity_rule_ids(self):
+        rules = await self._request("GET", "/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
+        return {rule["rule"] for rule in rules if rule.get("type") == RESOURCE_AFFINITY}
+
+    @staticmethod
+    def _rule_body(affinity, vmids):
+        return {"type": RESOURCE_AFFINITY, "affinity": affinity, "resources": ",".join(f"vm:{vmid}" for vmid in vmids)}
+
+    async def create_rule(self, rule_id, affinity, vmids):
+        await self._request("POST", "/cluster/ha/rules", data={"rule": rule_id, **self._rule_body(affinity, vmids)})
+
+    async def update_rule(self, rule_id, affinity, vmids):
+        await self._request("PUT", f"/cluster/ha/rules/{rule_id}", data=self._rule_body(affinity, vmids))
+
+    async def delete_rule(self, rule_id):
+        await self._request("DELETE", f"/cluster/ha/rules/{rule_id}")
 
 
 class PveClient(PveHttp):
