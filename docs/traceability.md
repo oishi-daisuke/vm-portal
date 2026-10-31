@@ -10,16 +10,16 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 |---|---|---|---|---|---|---|---|---|
 | REQ-001 | architecture.md | src/vm_portal/app.py, auth.py | test_foundation | n/a | - | - | n/a | 実装中 |
 | REQ-002 | permission-matrix: roles | src/vm_portal/matrix.py | test_foundation | n/a | - | - | n/a | 実装中 |
-| REQ-003 | architecture.md: 脅威モデル | src/vm_portal/db.py, admin.py | test_foundation | n/a | - | - | - | 実装中 |
-| REQ-004 | architecture.md: 脅威モデル | src/vm_portal/db.py | test_foundation | n/a | - | n/a | - | 実装中 |
-| REQ-005 | permission-matrix: 全体 | src/vm_portal/app.py | test_foundation | n/a | n/a | - | n/a | 実装中 |
-| REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | - | n/a | n/a | n/a | 実装中 |
+| REQ-003 | architecture.md: 脅威モデル | src/vm_portal/db.py, admin.py | test_foundation | n/a | - | test_authorization | test_leaks | 実装中 |
+| REQ-004 | architecture.md: 脅威モデル | src/vm_portal/db.py | test_foundation, test_authorization | n/a | - | n/a | test_leaks | 実装中 |
+| REQ-005 | permission-matrix: 全体 | src/vm_portal/app.py | test_foundation | n/a | n/a | test_authorization | n/a | 実装中 |
+| REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | test_pve_contract | n/a | n/a | n/a | 合格 |
 | REQ-007 | dependencies.md | scripts/check_dependencies.py, ci.yml | CI | n/a | n/a | n/a | n/a | 合格 |
 | REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 実装中 |
-| REQ-101 | vm.list, vm.status | - | - | - | - | - | - | 未着手 |
-| REQ-102 | vm.power | - | - | - | - | - | - | 未着手 |
+| REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | - | test_authorization | test_leaks | 実装中 |
+| REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | - | test_authorization | test_leaks | 実装中 |
 | REQ-103 | vm.console | - | - | - | - | - | - | 未着手 |
-| REQ-104 | vm.list, vm.status, vm.console | - | - | n/a | - | n/a | - | 未着手 |
+| REQ-104 | vm.list, vm.status, vm.console | src/vm_portal/app.py | test_leaks | n/a | - | n/a | test_leaks | 実装中 |
 | REQ-201 | vm.create | - | - | - | - | - | - | 未着手 |
 | REQ-202 | vm.create | - | - | - | - | n/a | n/a | 未着手 |
 | REQ-203 | catalog.iso | - | - | - | - | - | - | 未着手 |
