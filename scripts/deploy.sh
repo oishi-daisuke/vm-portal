@@ -44,6 +44,8 @@ REMOTE
   echo "PVE_TOKEN_ID=$(value PVE_TOKEN_ID)"
   echo "PVE_TOKEN_SECRET=$(value PVE_TOKEN_SECRET)"
   echo "PVE_CA_FILE=/etc/vm-portal/pve-root-ca.pem"
+  echo "PORTAL_VM_NODES=$(value PORTAL_VM_NODES)"
+  echo "PORTAL_VM_STORAGE=$(value PORTAL_VM_STORAGE)"
   echo "PORTAL_ORIGIN=$ORIGIN"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"

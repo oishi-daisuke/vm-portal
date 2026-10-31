@@ -1,7 +1,8 @@
 """PVE API のクライアント。呼び出す API は権限マトリクスにあるものに限る。"""
+import math
 import re
 import ssl
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 from websockets.asyncio.client import connect
@@ -9,10 +10,20 @@ from websockets.exceptions import WebSocketException
 
 POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
 MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
+SIZE_IN_GIB = {"": 1 / 1024**3, "K": 1 / 1024**2, "M": 1 / 1024, "G": 1, "T": 1024}
 
 
 class PveError(Exception):
     """PVE との通信に失敗した。内容は利用者へ返さない。"""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def definitive(self):
+        """PVE が依頼を拒否したと確定できるか。通信の失敗やノードの不達は、処理された可能性が残る。"""
+        return self.status is not None and self.status < 595
 
 
 class VmNotFound(Exception):
@@ -23,6 +34,27 @@ def vm_identity(config):
     """VM の設定から固有値を取り出す。VM ID と違い、VM を作り直すと変わる。"""
     match = re.search(r"(?:^|,)uuid=([0-9a-fA-F-]+)", str(config.get("smbios1", "")))
     return match.group(1).lower() if match else None
+
+
+def vm_disk_gb(config):
+    """VM の設定からディスク容量の合計を GiB で求める。CD-ROM は数えない。"""
+    total = 0.0
+    for key, value in config.items():
+        if re.fullmatch(r"(scsi|virtio|sata|ide)\d+", key) and "media=cdrom" not in str(value):
+            match = re.search(r"(?:^|,)size=(\d+)([KMGT]?)", str(value))
+            if match:
+                total += int(match.group(1)) * SIZE_IN_GIB[match.group(2)]
+    return math.ceil(total)
+
+
+def vm_memory_mb(config):
+    """VM の設定からメモリを求める。memory は数値か current=数値 の形を取る。"""
+    match = re.search(r"\d+", str(config.get("memory", 0)))
+    return int(match.group()) if match else 0
+
+
+def task_succeeded(task):
+    return str(task.get("exitstatus", "")).startswith(("OK", "WARNINGS"))
 
 
 def _version_tuple(version):
@@ -59,7 +91,7 @@ class PveClient:
         except httpx.HTTPError as error:
             raise PveError(f"{method} {path}: {type(error).__name__}") from error
         if response.status_code >= 400:
-            raise PveError(f"{method} {path}: HTTP {response.status_code}")
+            raise PveError(f"{method} {path}: HTTP {response.status_code}", status=response.status_code)
         try:
             return response.json()["data"]
         except (ValueError, KeyError) as error:
@@ -76,6 +108,38 @@ class PveClient:
             if resource.get("type") == "qemu" and not resource.get("template")
         ]
 
+    async def all_vmids(self):
+        """種類を問わず、クラスタで使われている VM ID を返す。"""
+        resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
+        return {resource.get("vmid") for resource in resources}
+
+    async def token_privileges(self):
+        """トークン自身が / に持つ権限を返す。"""
+        permissions = await self._request("GET", "/access/permissions", params={"path": "/"})
+        # 値が 0 の権限は下位のパスへ継承されない
+        return frozenset(name for name, inherited in permissions.get("/", {}).items() if inherited)
+
+    async def iso_exists(self, node, volid):
+        storage = volid.split(":", 1)[0]
+        content = await self._request("GET", f"/nodes/{node}/storage/{storage}/content", params={"content": "iso"})
+        return any(item.get("volid") == volid for item in content)
+
+    async def create_vm(self, node, params):
+        """作成を依頼し、タスクの UPID を返す。"""
+        return await self._request("POST", f"/nodes/{node}/qemu", data=params)
+
+    async def delete_vm(self, vmid, node):
+        """削除を依頼し、タスクの UPID を返す。"""
+        return await self._request(
+            "DELETE", f"/nodes/{node}/qemu/{vmid}", params={"purge": 1, "destroy-unreferenced-disks": 0},
+        )
+
+    async def task_status(self, node, upid):
+        return await self._request("GET", f"/nodes/{node}/tasks/{quote(upid, safe='')}/status")
+
+    async def node_of(self, vmid):
+        return await self._node_of(vmid)
+
     async def _node_of(self, vmid):
         for vm in await self.list_vms():
             if vm.get("vmid") == vmid:
@@ -86,8 +150,8 @@ class PveClient:
         node = node or await self._node_of(vmid)
         return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/config")
 
-    async def vm_status(self, vmid):
-        node = await self._node_of(vmid)
+    async def vm_status(self, vmid, node=None):
+        node = node or await self._node_of(vmid)
         return await self._request("GET", f"/nodes/{node}/qemu/{vmid}/status/current")
 
     async def power(self, vmid, action):

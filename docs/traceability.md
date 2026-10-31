@@ -16,19 +16,20 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | test_pve_contract | n/a | n/a | n/a | 合格 |
 | REQ-007 | dependencies.md | scripts/check_dependencies.py, ci.yml | CI | n/a | n/a | n/a | n/a | 合格 |
 | REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 合格 |
+| REQ-009 | permission-matrix: status, requirements.md: モード | src/vm_portal/matrix.py, admin.py, app.py | test_modes | test_step2_contract | test_step2_e2e | test_modes | n/a | 合格 |
 | REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-103 | vm.console | src/vm_portal/console.py, app.py, static/console.js | test_console | test_console_contract | test_portal_e2e | test_console_security | test_console_security | 合格 |
 | REQ-104 | vm.list, vm.status, vm.console | src/vm_portal/app.py | test_leaks | n/a | test_portal_e2e | n/a | test_leaks | 合格 |
-| REQ-201 | vm.create | - | - | - | - | - | - | 未着手 |
-| REQ-202 | vm.create | - | - | - | - | n/a | n/a | 未着手 |
-| REQ-203 | catalog.iso | - | - | - | - | - | - | 未着手 |
-| REQ-204 | vm.create | - | - | - | - | - | n/a | 未着手 |
-| REQ-205 | vm.create | - | - | - | - | - | n/a | 未着手 |
-| REQ-206 | catalog.network | - | - | - | - | - | - | 未着手 |
-| REQ-207 | vm.create: set_by_portal | - | - | - | n/a | - | - | 未着手 |
-| REQ-208 | vm.create | - | - | n/a | - | - | n/a | 未着手 |
-| REQ-209 | vm.delete | - | - | - | - | - | n/a | 未着手 |
+| REQ-201 | vm.create | src/vm_portal/app.py, db.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | test_step2 | 合格 |
+| REQ-202 | vm.create | src/vm_portal/app.py | test_step2 | test_step2_contract | test_step2_e2e | n/a | n/a | 合格 |
+| REQ-203 | catalog.iso | src/vm_portal/app.py, admin.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | test_step2 | 合格 |
+| REQ-204 | vm.create | src/vm_portal/profile.py, db.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | n/a | 合格 |
+| REQ-205 | vm.create | src/vm_portal/profile.py, db.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | n/a | 合格 |
+| REQ-206 | catalog.network | src/vm_portal/app.py, admin.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | test_step2 | 合格 |
+| REQ-207 | vm.create: set_by_portal | src/vm_portal/profile.py | test_step2 | test_step2_contract | n/a | test_step2 | test_step2 | 合格 |
+| REQ-208 | vm.create | src/vm_portal/db.py | test_step2 | n/a | test_step2_e2e | test_step2 | n/a | 合格 |
+| REQ-209 | vm.delete | src/vm_portal/app.py | test_step2 | test_step2_contract | test_step2_e2e | test_step2 | test_step2 | 合格 |
 | REQ-301 | vm.snapshot.* | - | - | - | - | - | - | 未着手 |
 | REQ-302 | vm.backup.* | - | - | - | - | - | - | 未着手 |
 | REQ-303 | vm.ha.* | - | - | - | - | - | - | 未着手 |

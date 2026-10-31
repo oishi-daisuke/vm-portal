@@ -1,6 +1,7 @@
 """HTTP API。経路は secured() でのみ登録し、既定で拒否する。"""
 import asyncio
 import contextlib
+import logging
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -30,9 +31,12 @@ from .console import (
     greet_browser,
     relay,
 )
-from .db import Database, User
+from .db import ASSIGNED, CREATING, DELETING, READY, Database, User
 from .matrix import load_matrix
-from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports, vm_identity
+from .profile import MAX_DISK_GB, MAX_DISKS, MAX_MEMORY_MB, MIN_MEMORY_MB, VM_NAME, choose_node, create_params
+from .pve import POWER_ACTIONS, PveClient, PveError, VmNotFound, supports, task_succeeded, vm_identity
+
+logger = logging.getLogger("vm_portal")
 
 COOKIE = "__Host-vm_portal_session"
 CONSOLE_PATH = "/ws/console/"
@@ -41,6 +45,7 @@ SESSION = "session"  # ログインだけを要求する経路
 STATIC_DIR = Path(__file__).parent / "static"
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_BODY_BYTES = 16 * 1024
+ABSENT_CHECKS = 3
 
 
 class ApiError(HTTPException):
@@ -61,8 +66,21 @@ class PowerRequest(StrictModel):
     action: Literal[POWER_ACTIONS]
 
 
+class DiskRequest(StrictModel):
+    size_gb: Annotated[int, Field(ge=1, le=MAX_DISK_GB)]
+
+
+class CreateVmRequest(StrictModel):
+    vmid: Annotated[int, Field(ge=100, le=999_999_999)]
+    name: Annotated[str, Field(pattern=VM_NAME)]
+    iso_id: Annotated[str, Field(min_length=1, max_length=63)]
+    disks: Annotated[list[DiskRequest], Field(min_length=1, max_length=MAX_DISKS)]
+    memory_mb: Annotated[int, Field(ge=MIN_MEMORY_MB, le=MAX_MEMORY_MB)]
+    network_id: Annotated[str, Field(min_length=1, max_length=63)]
+
+
 VmId = Annotated[int, FastApiPath(ge=100, le=999_999_999)]
-PUBLIC_STATUSES = {"running", "stopped", "paused"}
+PUBLIC_STATUSES = {"running", "stopped", "paused", CREATING, DELETING}
 
 
 def _public_status(status):
@@ -89,7 +107,7 @@ def session_actor(state, cookies):
     user = state.db.session_user(session_hash)
     if user is None or not user.enabled:
         return None
-    return Actor(user, state.matrix.capabilities_for(user.roles), session_hash)
+    return Actor(user, state.matrix.capabilities_for(user.roles, user.tenant_mode), session_hash)
 
 
 def _require(capability):
@@ -103,6 +121,8 @@ def _require(capability):
                 tenant=actor.user.tenant, source_ip=client_ip(request),
             )
             raise ApiError(403, "forbidden")
+        if capability != SESSION and request.method in MUTATING and not request.app.state.action_limiter.allow(actor.user.id):
+            raise ApiError(429, "too_many_requests")
         request.state.actor = actor
     return check
 
@@ -134,7 +154,7 @@ def _login_response(state, user):
     state.db.add_session(auth.token_hash(token), user.id, time.time() + max_age)
     response = JSONResponse({
         "username": user.username,
-        "capabilities": sorted(state.matrix.capabilities_for(user.roles)),
+        "capabilities": sorted(state.matrix.capabilities_for(user.roles, user.tenant_mode)),
     })
     response.set_cookie(
         COOKIE, token, max_age=max_age, path="/", secure=True, httponly=True, samesite="strict",
@@ -150,16 +170,17 @@ async def login(body: LoginRequest, request: Request):
     verdict = guard.admit(body.username, ip)
     if verdict == auth.LIMITED:
         raise ApiError(429, "too_many_requests")
-    user = state.db.user_by_name(body.username)
     valid = False
-    if verdict == auth.ADMIT:
-        try:
+    try:
+        user = state.db.user_by_name(body.username)
+        if verdict == auth.ADMIT:
             # scrypt は専用のスレッドで実行し、認可の処理と資源を奪い合わないようにする
             valid = await asyncio.get_running_loop().run_in_executor(
                 state.password_pool, auth.verify_password, body.password,
                 user.password_hash if user else auth.DUMMY_HASH,
             )
-        finally:
+    finally:
+        if verdict == auth.ADMIT:
             guard.finished()
     if user is not None and valid and user.enabled:
         guard.succeeded(body.username, ip)
@@ -186,11 +207,15 @@ def logout(request: Request, response: Response):
 @routes.secured("GET", "/api/me", SESSION)
 def me(request: Request):
     actor = request.state.actor
-    return {
+    body = {
         "username": actor.user.username,
         "tenant": actor.user.tenant,
         "capabilities": sorted(actor.capabilities),
     }
+    # 作成できる利用者にだけ、自テナントの範囲と上限を返す
+    if "vm.create" in actor.capabilities:
+        body["limits"] = request.app.state.db.tenant_limits(actor.user.tenant_id)
+    return body
 
 
 def _own_vm_or_404(request, vmid):
@@ -206,10 +231,14 @@ def _own_vm_or_404(request, vmid):
 
 
 async def _verify_identity(state, tenant_id, vmid):
-    """VM ID が再利用された別の VM なら、存在しないものとして扱う。"""
-    config = await state.pve.vm_config(vmid)
-    if vm_identity(config) != state.db.owned_vm_uuid(tenant_id, vmid):
+    """作成中、削除中の VM と、VM ID が再利用された別の VM は存在しないものとして扱う。"""
+    owned = state.db.owned_vm(tenant_id, vmid)
+    if owned is None or owned["state"] != READY:
         raise VmNotFound(vmid)
+    config = await state.pve.vm_config(vmid)
+    if vm_identity(config) != owned["vm_uuid"]:
+        raise VmNotFound(vmid)
+    return config
 
 
 @routes.secured("GET", "/api/vms", "vm.list")
@@ -217,20 +246,240 @@ async def list_vms(request: Request):
     actor = request.state.actor
     state = request.app.state
     owned = state.db.owned_vms(actor.user.tenant_id)
-    vms = [vm for vm in await state.pve.list_vms() if vm.get("vmid") in owned]
+    result = [
+        {"vmid": vmid, "name": row["name"], "status": row["state"]}
+        for vmid, row in owned.items() if row["state"] != READY
+    ]
+    vms = [
+        vm for vm in await state.pve.list_vms()
+        if vm.get("vmid") in owned and owned[vm["vmid"]]["state"] == READY
+    ]
     configs = await asyncio.gather(
         *(state.pve.vm_config(vm["vmid"], node=vm["node"]) for vm in vms), return_exceptions=True,
     )
-    result = []
-    for vm, config in zip(vms, configs):
+    verified = [
+        (vm, config) for vm, config in zip(vms, configs)
         # 設定を読めない VM と固有値が違う VM は見せない
-        if isinstance(config, PveError) or vm_identity(config) != owned[vm["vmid"]]:
-            continue
+        if not isinstance(config, PveError) and vm_identity(config) == owned[vm["vmid"]]["vm_uuid"]
+    ]
+    statuses = await asyncio.gather(*(_current_status(state, vm) for vm, _config in verified))
+    for (vm, config), status in zip(verified, statuses):
         # /cluster/resources の name は VM ID の再利用直後に前の VM の名前になるため使わない
-        result.append({
-            "vmid": vm["vmid"], "name": str(config.get("name", "")), "status": _public_status(vm.get("status")),
-        })
+        result.append({"vmid": vm["vmid"], "name": str(config.get("name", "")), "status": status})
     return sorted(result, key=lambda vm: vm["vmid"])
+
+
+async def _current_status(state, vm):
+    """/cluster/resources の状態は、作成直後に欠けるか、同じ ID の前の VM の値になるため使わない。"""
+    try:
+        return _public_status((await state.pve.vm_status(vm["vmid"], node=vm["node"])).get("status"))
+    except (PveError, VmNotFound):
+        return "unknown"
+
+
+def _track(state, coroutine):
+    """裏で動く処理を保持する。参照が消えると途中で回収されるため。"""
+    task = asyncio.create_task(coroutine)
+    state.background_tasks.add(task)
+    task.add_done_callback(state.background_tasks.discard)
+    task.add_done_callback(_log_task_failure)
+
+
+def _log_task_failure(task):
+    if not task.cancelled() and task.exception():
+        logger.error("バックグラウンド処理が失敗しました: %s", type(task.exception()).__name__)
+
+
+async def _finish_create(state, row, actor_name):
+    """作成タスクの結果を待ち、作成した VM の固有値を所有権に結び付ける。"""
+    vmid, reservation = row["vmid"], row["reservation"]
+
+    def audit(result):
+        state.db.audit(actor_name, "vm.create", result, tenant=row["tenant"], target=f"vm:{vmid}")
+
+    start = time.time()
+    while time.time() - start < state.settings.vm_task_seconds:
+        try:
+            task = await state.pve.task_status(row["node"], row["task_upid"])
+            if task.get("status") == "stopped":
+                if not task_succeeded(task):
+                    audit("failed" if state.db.release(vmid, reservation) else "abandoned")
+                    return
+                config = await state.pve.vm_config(vmid, node=row["node"])
+                if vm_identity(config) and not config.get("lock"):
+                    finished = state.db.finish_create(vmid, reservation, vm_identity(config))
+                    audit("ok" if finished else "abandoned")
+                    return
+        except PveError:
+            pass  # PVE に聞けない間は結果が分からないため、予約を解除しない
+        await asyncio.sleep(state.settings.vm_poll_seconds)
+    # 予約は残し、ポータルの再起動で確認を再開する
+    audit("timeout")
+
+
+async def _finish_delete(state, row, actor_name):
+    """削除の結果を待って、所有権を解除する。タスクが分からなければ VM の有無で確かめる。"""
+    vmid, reservation = row["vmid"], row["reservation"]
+
+    def audit(result):
+        state.db.audit(actor_name, "vm.delete", result, tenant=row["tenant"], target=f"vm:{vmid}")
+
+    start = time.time()
+    absent = 0
+    while time.time() - start < state.settings.vm_task_seconds:
+        try:
+            if row["task_upid"]:
+                task = await state.pve.task_status(row["node"], row["task_upid"])
+                if task.get("status") == "stopped":
+                    if task_succeeded(task):
+                        audit("ok" if state.db.release(vmid, reservation) else "abandoned")
+                    else:
+                        state.db.cancel_deleting(vmid, reservation)
+                        audit("failed")
+                    return
+            else:
+                # 一度の欠落では判断しない
+                absent = absent + 1 if vmid not in await state.pve.all_vmids() else 0
+                if absent >= ABSENT_CHECKS:
+                    audit("ok" if state.db.release(vmid, reservation) else "abandoned")
+                    return
+        except PveError:
+            pass
+        await asyncio.sleep(state.settings.vm_poll_seconds)
+    audit("timeout")
+
+
+def _resume_unfinished(state):
+    for row in state.db.unfinished_vms():
+        if row["state"] == DELETING:
+            _track(state, _finish_delete(state, row, "portal"))
+        elif row["task_upid"]:
+            _track(state, _finish_create(state, row, "portal"))
+        else:
+            # 依頼の結果が分からない行は、同じ ID の別の VM を取り込まないよう管理者に任せる
+            logger.warning("作成の結果が不明な VM があります: %s", row["vmid"])
+
+
+@routes.secured("POST", "/api/vms", "vm.create", status_code=202)
+async def create_vm(body: CreateVmRequest, request: Request):
+    actor = request.state.actor
+    state = request.app.state
+    settings = state.settings
+    tenant_id = actor.user.tenant_id
+    if not settings.vm_nodes or not settings.vm_storage:
+        raise ApiError(503, "not_configured")
+    iso = state.db.iso(body.iso_id)
+    network = state.db.tenant_network(tenant_id, body.network_id)
+    if iso is None or network is None:
+        raise ApiError(400, "invalid_request")
+
+    def audit(result):
+        state.db.audit(
+            actor.user.username, "vm.create", result, tenant=actor.user.tenant,
+            target=f"vm:{body.vmid}", source_ip=client_ip(request),
+        )
+
+    # 記録できなければ操作しない
+    audit("requested")
+    disk_gb = sum(disk.size_gb for disk in body.disks)
+    # 範囲の外の VM ID については、PVE に存在するかどうかを問い合わせない
+    tenant = next(row for row in state.db.tenants() if row["id"] == tenant_id)
+    if tenant["vmid_min"] is None or not tenant["vmid_min"] <= body.vmid <= tenant["vmid_max"]:
+        audit("vmid_out_of_range")
+        raise ApiError(403, "vmid_out_of_range")
+    vms = await state.pve.list_vms()
+    if body.vmid in await state.pve.all_vmids():
+        audit("vmid_in_use")
+        raise ApiError(409, "vmid_in_use")
+    node = choose_node(settings.vm_nodes, vms)
+    problem = state.db.reserve_vm(tenant_id, body.vmid, body.name, node, body.memory_mb, disk_gb)
+    if problem:
+        audit(problem)
+        raise ApiError(403 if problem == "quota_exceeded" else 409, problem)
+    row = {**state.db.owned_vm(tenant_id, body.vmid), "tenant": actor.user.tenant}
+    try:
+        upid = await state.pve.create_vm(node, create_params(
+            settings, body.vmid, body.name, body.memory_mb, [disk.size_gb for disk in body.disks],
+            iso["volid"], network["bridge"], network["tag"],
+        ))
+    except PveError as error:
+        if error.definitive:
+            state.db.release(body.vmid, row["reservation"])
+            audit("failed")
+        else:
+            # VM ができている可能性があるため、予約を残して管理者の確認を待つ
+            audit("unknown")
+        raise
+    state.db.set_task(body.vmid, row["reservation"], upid)
+    _track(state, _finish_create(state, {**row, "task_upid": upid}, actor.user.username))
+    audit("accepted")
+    return {"accepted": True, "vmid": body.vmid}
+
+
+@routes.secured("DELETE", "/api/vms/{vmid}", "vm.delete", status_code=202)
+async def delete_vm(vmid: VmId, request: Request):
+    actor = _own_vm_or_404(request, vmid)
+    state = request.app.state
+
+    def audit(result):
+        state.db.audit(
+            actor.user.username, "vm.delete", result, tenant=actor.user.tenant,
+            target=f"vm:{vmid}", source_ip=client_ip(request),
+        )
+
+    audit("requested")
+    result = "failed"
+    row = None
+    upid = None
+    try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
+        row = state.db.owned_vm(actor.user.tenant_id, vmid)
+        # 管理者が割り当てた VM は削除させない
+        if row["origin"] == ASSIGNED:
+            result = "not_deletable"
+            raise ApiError(403, "not_deletable")
+        status = await state.pve.vm_status(vmid)
+        if status.get("status") != "stopped":
+            result = "must_be_stopped"
+            raise ApiError(409, "must_be_stopped")
+        node = await state.pve.node_of(vmid)
+        if not state.db.mark_deleting(vmid, node):
+            result = "not_found"
+            raise ApiError(404, "not_found")
+        row["node"] = node
+        result = "deleting"
+        upid = await state.pve.delete_vm(vmid, node)
+        result = "accepted"
+    except VmNotFound:
+        result = "not_found"
+        raise ApiError(404, "not_found") from None
+    except PveError as error:
+        if result == "deleting":
+            # 拒否されたなら元に戻す。結果が不明なら、VM の有無を確かめ続ける
+            result = "unknown"
+            if error.definitive:
+                state.db.cancel_deleting(vmid, row["reservation"])
+                result = "failed"
+        raise
+    finally:
+        if result in ("accepted", "unknown"):
+            state.db.set_task(vmid, row["reservation"], upid)
+            _track(state, _finish_delete(
+                state, {**row, "task_upid": upid, "tenant": actor.user.tenant}, actor.user.username,
+            ))
+        audit(result)
+    return {"accepted": True}
+
+
+@routes.secured("GET", "/api/catalog/isos", "catalog.iso")
+def catalog_isos(request: Request):
+    return [{"id": iso["id"], "name": iso["display_name"]} for iso in request.app.state.db.isos()]
+
+
+@routes.secured("GET", "/api/catalog/networks", "catalog.network")
+def catalog_networks(request: Request):
+    networks = request.app.state.db.tenant_networks(request.state.actor.user.tenant_id)
+    return [{"id": network["id"], "name": network["display_name"]} for network in networks]
 
 
 @routes.secured("GET", "/api/vms/{vmid}", "vm.status")
@@ -377,10 +626,11 @@ async def _relay_console(state, websocket, actor, grant, audit):
             audit("failed")
     finally:
         await upstream.close()
-        with contextlib.suppress(RuntimeError):
-            await websocket.close()
         if connected:
             audit("ok", action="vm.console.disconnect")
+        # 相手がすでに切断していれば、閉じる処理は失敗する
+        with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+            await websocket.close()
 
 
 class BodyLimit:
@@ -424,6 +674,21 @@ class WebSocketGateway:
             await self.app(scope, receive, send)
 
 
+async def _check_token(state):
+    """モードとトークンの権限のずれを記録する。ポータル全体は止めない。"""
+    highest = max((tenant["mode"] for tenant in state.db.tenants()), default=1)
+    required = state.matrix.privileges_for_mode(highest)
+    try:
+        held = await state.pve.token_privileges()
+    except PveError:
+        logger.warning("PVE トークンの権限を確認できませんでした")
+        return
+    if required - held:
+        logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(required - held))
+    if held - required:
+        logger.warning("PVE トークンに最高モード %s では不要な権限があります: %s", highest, sorted(held - required))
+
+
 def _security_headers(response, settings):
     websocket_origin = settings.origin.replace("https://", "wss://", 1)
     response.headers["Content-Security-Policy"] = (
@@ -447,7 +712,11 @@ def create_app(settings=None, pve=None, db=None):
         version = await client.version()
         if not supports(version, matrix.pve_minimum):
             raise RuntimeError(f"PVE {matrix.pve_minimum} 以降が必要です（接続先: {version}）")
+        await _check_token(app.state)
+        _resume_unfinished(app.state)
         yield
+        for task in list(app.state.background_tasks):
+            task.cancel()
         await client.aclose()
         app.state.password_pool.shutdown(wait=False)
 
@@ -458,6 +727,8 @@ def create_app(settings=None, pve=None, db=None):
     app.state.db = db or Database(settings.db_path)
     app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
     app.state.console_connections = {}
+    app.state.background_tasks = set()
+    app.state.action_limiter = auth.ActionLimiter()
     app.state.login_guard = auth.LoginGuard()
     app.state.password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")
     app.include_router(routes.router)

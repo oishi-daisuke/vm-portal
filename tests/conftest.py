@@ -28,6 +28,7 @@ def db(tmp_path, password_hash):
     database.add_user("alice", password_hash, a, ["step1-operator"])
     database.add_user("bob", password_hash, b, ["step1-operator"])
     database.add_user("norole", password_hash, a, [])
+    database.add_user("carol", password_hash, a, ["step3-manager"])
     database.assign_vm(9001, a, fake_uuid(9001))
     database.assign_vm(9002, b, fake_uuid(9002))
     database.assign_vm(9003, a, fake_uuid(9003))

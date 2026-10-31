@@ -1,10 +1,11 @@
-"""権限マトリクスを読み、承認済みのステップの capability だけを有効にする。"""
+"""権限マトリクスを読む。有効な権限は「ロール、テナントのモード、承認済みのステップ」の積とする。"""
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 APPROVED = "approved"
+TOKEN = "portal-vm"
 
 
 class MatrixError(Exception):
@@ -15,15 +16,27 @@ class MatrixError(Exception):
 class Matrix:
     pve_minimum: str
     roles: dict[str, frozenset[str]]
+    capability_steps: dict[str, int]
+    approved_steps: frozenset[int]
+    token_privileges: dict[int, frozenset[str]]
 
-    def capabilities_for(self, roles):
+    def capabilities_for(self, roles, mode):
+        """ロールが持つ capability のうち、モード以下のステップのものを返す。"""
         result = set()
         for role in roles:
             result |= self.roles.get(role, frozenset())
-        return frozenset(result)
+        return frozenset(cap for cap in result if self.capability_steps[cap] <= mode)
 
     def all_capabilities(self):
         return frozenset().union(*self.roles.values())
+
+    def privileges_for_mode(self, mode):
+        """モードで必要な PVE トークンの権限。"""
+        result = set()
+        for step, privileges in self.token_privileges.items():
+            if step <= mode:
+                result |= privileges
+        return frozenset(result)
 
 
 def _expand(name, roles, seen=()):
@@ -42,10 +55,10 @@ def load_matrix(path):
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     status = data["status"]
     capabilities = data["capabilities"]
-    enabled = {
-        name for name, cap in capabilities.items()
-        if status.get(f"step{cap['step']}") == APPROVED
-    }
+    approved_steps = frozenset(
+        int(key.removeprefix("step")) for key, value in status.items() if value == APPROVED
+    )
+    enabled = {name for name, cap in capabilities.items() if cap["step"] in approved_steps}
     roles = {}
     for name in data["roles"]:
         expanded = _expand(name, data["roles"])
@@ -53,4 +66,11 @@ def load_matrix(path):
         if unknown:
             raise MatrixError(f"未定義の capability です: {sorted(unknown)}")
         roles[name] = frozenset(expanded & enabled)
-    return Matrix(pve_minimum=str(data["pve_minimum"]), roles=roles)
+    privileges = data.get("pve_tokens", {}).get(TOKEN, {}).get("privileges_by_step", {})
+    return Matrix(
+        pve_minimum=str(data["pve_minimum"]),
+        roles=roles,
+        capability_steps={name: cap["step"] for name, cap in capabilities.items()},
+        approved_steps=approved_steps,
+        token_privileges={int(step): frozenset(values) for step, values in privileges.items()},
+    )

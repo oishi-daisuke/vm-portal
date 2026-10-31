@@ -2,6 +2,7 @@
 import asyncio
 import json
 import struct
+from urllib.parse import parse_qs
 
 import httpx
 
@@ -15,6 +16,8 @@ SECRET_NODE = "secret-node-1"
 SECRET_POOL = "secret-pool"
 SECRET_STORAGE = "secret-storage"
 SECRET_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000000:qmstart:9001:svc@pve!portal-vm:"
+CREATE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000001:qmcreate:9011:svc@pve!portal-vm:"
+DELETE_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000002:qmdestroy:9011:svc@pve!portal-vm:"
 TOKEN_SECRET = "00000000-test-secret-0000"
 ORIGIN = "https://portal.example.invalid"
 TICKET = "TICKET12-rest-of-ticket"
@@ -83,6 +86,14 @@ class FakePve:
         self.containers = {9003: {"name": "a-container", "status": "running"}}
         self.templates = {9004: {"name": "a-template", "status": "stopped"}}
         self.uuids = {}
+        self.create_fail = False
+        self.create_silently_fails = False
+        self.create_stays_locked = False
+        self.create_times_out = False
+        self.delete_times_out = False
+        self.delete_task_fails = False
+        self.task_unreachable = False
+        self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
 
     def _resources(self):
         def entry(vmid, vm, kind="qemu", template=0):
@@ -106,7 +117,19 @@ class FakePve:
             return httpx.Response(200, json={"data": {"version": self.version}})
         if path == "/cluster/resources":
             return httpx.Response(200, json={"data": self._resources()})
+        if path == "/access/permissions":
+            return httpx.Response(200, json={"data": {"/": {name: 1 for name in self.token_privilege_names}}})
         parts = path.strip("/").split("/")
+        if request.method == "POST" and parts[:1] == ["nodes"] and parts[2:] == ["qemu"]:
+            return self._create(request)
+        if request.method == "DELETE" and parts[:1] == ["nodes"] and parts[2] == "qemu" and len(parts) == 4:
+            if not self.delete_task_fails:
+                self.vms.pop(int(parts[3]), None)
+            if self.delete_times_out:
+                raise httpx.ReadTimeout("timeout")
+            return httpx.Response(200, json={"data": DELETE_UPID})
+        if parts[:1] == ["nodes"] and parts[2] == "tasks":
+            return self._task(parts[3])
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["status"]:
             vmid = int(parts[3])
             if parts[5] == "current":
@@ -118,8 +141,11 @@ class FakePve:
             return httpx.Response(200, json={"data": SECRET_UPID})
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:] == ["config"]:
             vmid = int(parts[3])
+            if vmid not in self.vms:
+                return httpx.Response(500, json={"errors": f"no config on {SECRET_NODE}"})
+            lock = {"lock": "create"} if self.create_stays_locked else {}
             return httpx.Response(200, json={"data": {
-                "name": self.vms[vmid]["name"], "memory": 1024, "scsi0": f"{SECRET_STORAGE}:vm-disk",
+                **lock, "name": self.vms[vmid]["name"], "memory": 1024, "scsi0": f"{SECRET_STORAGE}:vm-disk",
                 "net0": "virtio,bridge=vmbr-secret", "tags": self.vms[vmid].get("tags", "internal-tag"),
                 "smbios1": f"uuid={self.uuids.get(vmid, fake_uuid(vmid))}",
             }})
@@ -129,6 +155,28 @@ class FakePve:
                 "upid": SECRET_UPID, "cert": "cert",
             }})
         return httpx.Response(404, json={"data": None})
+
+    def _create(self, request):
+        if self.create_fail:
+            return httpx.Response(500, json={"errors": f"storage full on {SECRET_NODE}"})
+        params = {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        if not self.create_silently_fails:
+            self.vms[int(params["vmid"])] = {"name": params["name"], "status": "stopped"}
+        if self.create_times_out:
+            raise httpx.ReadTimeout("timeout")
+        return httpx.Response(200, json={"data": CREATE_UPID})
+
+    def _task(self, upid):
+        if self.task_unreachable:
+            return httpx.Response(595, json={"errors": "no route"})
+        running = {"status": "running"}
+        stopped = {"status": "stopped", "exitstatus": "OK"}
+        failed = {"status": "stopped", "exitstatus": f"unable to create on {SECRET_NODE}"}
+        if upid == DELETE_UPID:
+            return httpx.Response(200, json={"data": failed if self.delete_task_fails else stopped})
+        if self.create_silently_fails:
+            return httpx.Response(200, json={"data": failed})
+        return httpx.Response(200, json={"data": running if self.create_stays_locked else stopped})
 
     def client(self):
         client = PveClient(
@@ -157,6 +205,9 @@ def settings_for(tmp_path):
         pve_ca_file="unused",
         origin=ORIGIN,
         db_path=str(tmp_path / "portal.sqlite3"),
+        vm_nodes=(SECRET_NODE,),
+        vm_storage=SECRET_STORAGE,
+        vm_poll_seconds=0.01,
     )
 
 

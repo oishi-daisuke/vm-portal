@@ -68,7 +68,7 @@ h2 { margin: 0; font-size: 1.125rem; }
 .card h2 { margin-bottom: 8px; }
 label { font-size: 0.875rem; color: var(--muted); }
 
-input {
+input, select {
   padding: 8px 10px;
   font: inherit;
   color: inherit;
@@ -92,11 +92,21 @@ button:hover:not(:disabled) { border-color: var(--accent); }
 button:disabled { opacity: 0.5; cursor: default; }
 button.primary { margin-top: 12px; padding: 8px 12px; color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
 button.danger { color: var(--danger); }
+button.primary-small { color: var(--accent-text); background: var(--accent); border-color: var(--accent); }
+dialog { width: min(420px, calc(100vw - 32px)); padding: 0; color: inherit; background: transparent; border: 0; }
+dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.dialog-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .message { margin: 0 0 12px; padding: 8px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
 .error { margin: 8px 0 0; color: var(--danger); font-size: 0.875rem; }
+
+.limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 0 0 12px; }
+.limits div { padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.limits dt { font-size: 0.8125rem; color: var(--muted); }
+.limits dd { margin: 2px 0 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hint { margin: 0 0 4px; font-size: 0.875rem; color: var(--muted); }
 
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
 table { width: 100%; border-collapse: collapse; }
@@ -106,7 +116,7 @@ th { font-size: 0.8125rem; font-weight: 600; color: var(--muted); }
 td.vm-id { font-variant-numeric: tabular-nums; }
 
 .status-running { color: var(--ok); font-weight: 600; }
-.status-stopped, .status-paused, .status-unknown { color: var(--muted); }
+.status-stopped, .status-paused, .status-unknown, .status-creating, .status-deleting { color: var(--muted); }
 .actions { display: flex; gap: 6px; align-items: center; }
 
 .console-page { display: flex; flex-direction: column; height: 100dvh; }

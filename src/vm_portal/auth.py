@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import secrets
+import threading
 import time
 
 SCRYPT_N = 2**15
@@ -103,3 +104,24 @@ class LoginGuard:
 
     def succeeded(self, username, ip):
         self._failures.pop((username, ip), None)
+
+
+MUTATIONS_PER_MINUTE = 60
+
+
+class ActionLimiter:
+    """利用者ごとの変更操作の上限。1 利用者が PVE と監査ログへ与える負荷を抑える。"""
+
+    def __init__(self):
+        self._times = {}
+        self._lock = threading.Lock()
+
+    def allow(self, user_id):
+        now = time.time()
+        with self._lock:
+            times = [t for t in self._times.get(user_id, []) if now - t < 60]
+            allowed = len(times) < MUTATIONS_PER_MINUTE
+            if allowed:
+                times.append(now)
+            self._times[user_id] = times
+            return allowed

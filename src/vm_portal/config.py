@@ -45,6 +45,11 @@ class Settings:
     console_max_seconds: int = 4 * 3600
     console_recheck_seconds: float = 5
     console_max_connections: int = 3
+    vm_nodes: tuple[str, ...] = ()
+    vm_storage: str = ""
+    vm_cores: int = 2
+    vm_task_seconds: float = 600
+    vm_poll_seconds: float = 2
 
     @classmethod
     def from_env(cls, env=None):
@@ -57,4 +62,6 @@ class Settings:
             origin=_origin(_required(env, "PORTAL_ORIGIN")),
             db_path=_required(env, "PORTAL_DB"),
             matrix_file=env.get("PORTAL_MATRIX_FILE") or cls.matrix_file,
+            vm_nodes=tuple(node.strip() for node in env.get("PORTAL_VM_NODES", "").split(",") if node.strip()),
+            vm_storage=env.get("PORTAL_VM_STORAGE", "").strip(),
         )
