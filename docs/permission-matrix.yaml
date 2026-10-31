@@ -1,11 +1,14 @@
-# 権限マトリクス（案）。人の承認なしに変更しない。
+# 権限マトリクス。人の承認なしに変更しない。承認の状況は status を参照。
 #
 # evidence:
 #   schema        = PVE 9.2.3 と 9.2.13 の API スキーマの permissions で確認済み
 #   contract-test = スキーマに明記がない。実機の契約テストで最小権限を確定する
 #   portal-only   = PVE API を呼ばず、ポータルの DB だけで完結する
 version: 1
-status: proposal
+status:
+  step1: approved
+  step2: proposal
+  step3: proposal
 pve_minimum: "9.2"
 schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
 
@@ -106,7 +109,7 @@ capabilities:
     evidence: contract-test
     expose: [ポータルの WebSocket]
     hide: [vncticket, port, node]
-    note: トークンで vncwebsocket を開けるかは未確認。最初のスパイクで確定する。
+    note: トークンで vncwebsocket を開けることは確認済み。VNC 認証の代行はステップ1の契約テストで確定する。
 
   vm.create:
     step: 2
