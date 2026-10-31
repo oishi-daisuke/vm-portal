@@ -387,7 +387,7 @@ def test_list_contains_only_public_fields(login, step3):
     carol = login("carol")
     run(carol, step3)
     body = carol.get(f"/api/vms/{OWN}/backups").json()
-    assert set(body) == {"items", "limit", "capacity"}
+    assert set(body) == {"items", "limit", "busy", "capacity"}
     assert set(body["items"][0]) == {"id", "created_at", "size_bytes", "state"}
 
 

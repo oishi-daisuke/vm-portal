@@ -143,7 +143,8 @@ def test_step3_lifecycle(page, origin, step3, internal_words, env):
     expect(page.locator("#snapshot-usage")).to_have_text("1 / 5 個")
     snapshot.get_by_role("button", name="ロールバック").click()
     expect(page.locator("#protect-notice")).to_contain_text("ロールバックを受け付けました")
-    expect(snapshot.get_by_role("button", name="ロールバック")).to_be_enabled(timeout=TASK_MS)
+    expect(page.locator("#protect-busy")).to_be_hidden(timeout=TASK_MS)
+    expect(snapshot.get_by_role("button", name="ロールバック")).to_be_enabled()
 
     # バックアップとリストア。リストアでスナップショットが消える
     page.get_by_role("button", name="バックアップを取得").click()
@@ -153,10 +154,7 @@ def test_step3_lifecycle(page, origin, step3, internal_words, env):
     expect(page.locator("#backup-usage")).to_contain_text("/ 2.0 GB")
     backup.get_by_role("button", name="リストア").click()
     expect(page.locator("#protect-notice")).to_contain_text("リストアを受け付けました")
-    expect(backup.get_by_role("button", name="リストア")).to_be_enabled(timeout=TASK_MS)
-    page.wait_for_timeout(1000)
-    close_protection(page)
-    open_protection(page, first)
+    expect(page.locator("#protect-busy")).to_be_hidden(timeout=TASK_MS)
     expect(page.locator("#snapshot-rows tr")).to_have_count(0)
 
     # HA。有効にしても停止中の VM は起動しない

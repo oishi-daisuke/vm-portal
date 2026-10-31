@@ -98,7 +98,7 @@ function renderSnapshots(body) {
   const base = `/api/vms/${current.vmid}/snapshots`;
   $("snapshot-usage").textContent = `${body.items.length} / ${body.limit} 個`;
   $("snapshot-rows").replaceChildren(...body.items.map((item) => {
-    const ready = item.state === "ready";
+    const ready = item.state === "ready" && !body.busy;
     const actions = [];
     if (can("vm.snapshot.rollback")) {
       actions.push(button("ロールバック", () => {
@@ -115,7 +115,7 @@ function renderSnapshots(body) {
     return row([item.name, formatTime(item.created_at), STATE_LABELS[item.state] || ""], actions);
   }));
   $("snapshot-table").hidden = body.items.length === 0;
-  return body.items.some((item) => item.state !== "ready");
+  return body.busy;
 }
 
 function renderBackups(body) {
@@ -123,7 +123,7 @@ function renderBackups(body) {
   const { used_bytes: used, limit_bytes: limit } = body.capacity;
   $("backup-usage").textContent = `${body.items.length} / ${body.limit} 個。テナント全体の合計 ${formatBytes(used)} / ${formatBytes(limit)}`;
   $("backup-rows").replaceChildren(...body.items.map((item) => {
-    const ready = item.state === "ready";
+    const ready = item.state === "ready" && !body.busy;
     const actions = [];
     if (can("vm.backup.restore")) {
       actions.push(button("リストア", () => {
@@ -137,10 +137,10 @@ function renderBackups(body) {
         act("DELETE", `${base}/${item.id}`, null, "削除を受け付けました。", "削除に失敗しました。");
       }, { disabled: !ready, danger: true }));
     }
-    return row([formatTime(item.created_at), ready ? formatBytes(item.size_bytes) : "-", STATE_LABELS[item.state] || ""], actions);
+    return row([formatTime(item.created_at), item.state === "ready" ? formatBytes(item.size_bytes) : "-", STATE_LABELS[item.state] || ""], actions);
   }));
   $("backup-table").hidden = body.items.length === 0;
-  return body.items.some((item) => item.state !== "ready");
+  return body.busy;
 }
 
 function renderHa(body) {
@@ -171,6 +171,11 @@ async function refreshDialog() {
   await load("vm.ha.read", "ha", renderHa, "protect-ha");
   $("snapshot-form").hidden = !can("vm.snapshot.write");
   $("backup-run").hidden = !can("vm.backup.run");
+  // 処理の間は他の操作を受け付けないため、終わるまで押せなくして、一覧を更新し続ける
+  $("protect-busy").hidden = !pending;
+  $("snapshot-submit").disabled = pending;
+  $("backup-run").disabled = pending;
+  $("ha-toggle").disabled = pending;
   if (pending) refreshTimer = setTimeout(refreshDialog, REFRESH_MS);
 }
 

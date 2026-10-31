@@ -68,6 +68,7 @@
       <h2 id="protect-title"></h2>
       <p id="protect-notice" class="hint" role="status" hidden></p>
       <p id="protect-error" class="error" role="alert" hidden></p>
+      <p id="protect-busy" class="hint" role="status" hidden>処理を実行中です。終わるまで他の操作はできません。</p>
 
       <section id="protect-snapshots" hidden>
         <h3>スナップショット</h3>
@@ -75,7 +76,7 @@
         <form id="snapshot-form" class="inline-form">
           <label for="snapshot-name">名前</label>
           <input id="snapshot-name" required maxlength="40">
-          <button type="submit">スナップショットを作成</button>
+          <button id="snapshot-submit" type="submit">スナップショットを作成</button>
         </form>
         <div class="table-wrap">
           <table id="snapshot-table" hidden>

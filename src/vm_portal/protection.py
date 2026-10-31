@@ -158,6 +158,7 @@ async def list_snapshots(vmid: VmId, request: Request):
             for row in rows if row["id"] not in missing
         ],
         "limit": MAX_SNAPSHOTS,
+        "busy": state.db.operation(vmid) is not None,
     }
 
 
@@ -255,6 +256,7 @@ async def list_backups(vmid: VmId, request: Request):
             for row in rows if row["id"] not in missing
         ],
         "limit": MAX_BACKUPS,
+        "busy": state.db.operation(vmid) is not None,
         "capacity": state.db.backup_capacity(tenant_id),
     }
 
