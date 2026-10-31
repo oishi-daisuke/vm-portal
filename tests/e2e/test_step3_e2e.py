@@ -68,9 +68,9 @@ def step3(env):
 
 
 def create_vm(page, origin, vmid, name):
-    response = page.request.post(f"{origin}/api/vms", headers={"Origin": origin}, data=json.dumps({
+    response = page.request.post(f"{origin}/api/vms", headers={"Origin": origin}, data={
         "vmid": vmid, "name": name, "iso_id": ISO_ID, "disks": [{"size_gb": 1}], "memory_mb": 256, "network_id": NETWORK_ID,
-    }), )
+    })
     assert response.status == 202, response.text()
 
 

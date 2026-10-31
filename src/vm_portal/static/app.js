@@ -246,8 +246,7 @@ $("login").addEventListener("submit", async (event) => {
     $("login-error").hidden = false;
     return;
   }
-  await initProtection({ api, showLogin, showMessage, loadVms });
-start();
+  await start();
 });
 
 $("logout").addEventListener("click", async () => {
@@ -303,4 +302,5 @@ $("refresh").addEventListener("click", () => {
   loadVms();
 });
 
+initProtection({ api, showLogin, showMessage, loadVms });
 start();
