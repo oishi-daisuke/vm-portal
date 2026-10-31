@@ -43,6 +43,7 @@ from .pve import (
     VmNotFound,
     created_by_task,
     has_infra_tag,
+    has_unused_disk,
     supports,
     task_succeeded,
     vm_identity,
@@ -469,7 +470,7 @@ async def create_vm(body: CreateVmRequest, request: Request):
 
 
 @routes.secured("DELETE", "/api/vms/{vmid}", "vm.delete", status_code=202)
-async def delete_vm(vmid: VmId, request: Request):
+async def delete_vm(vmid: VmId, request: Request, delete_backups: bool = False):
     actor = _own_vm_or_404(request, vmid)
     state = request.app.state
 
@@ -484,12 +485,20 @@ async def delete_vm(vmid: VmId, request: Request):
     row = None
     upid = None
     try:
-        await _verify_identity(state, actor.user.tenant_id, vmid)
+        config = await _verify_identity(state, actor.user.tenant_id, vmid)
         row = state.db.owned_vm(actor.user.tenant_id, vmid)
         # 管理者が割り当てた VM は削除させない
         if row["origin"] == ASSIGNED:
             result = "not_deletable"
             raise ApiError(403, "not_deletable")
+        # 取り込まれたディスクは VM のものとは限らない。削除すると一緒に消えるため、管理者が確認する
+        if has_unused_disk(config):
+            result = "needs_admin"
+            raise ApiError(409, "needs_admin")
+        backups = state.db.backups(vmid, actor.user.tenant_id, row["vm_uuid"])
+        if backups and not delete_backups:
+            result = "has_backups"
+            raise ApiError(409, "has_backups")
         status = await state.pve.vm_status(vmid)
         if status.get("status") != "stopped":
             result = "must_be_stopped"
@@ -503,6 +512,12 @@ async def delete_vm(vmid: VmId, request: Request):
             raise ApiError(404, "not_found")
         row["node"] = node
         result = "deleting"
+        if backups:
+            _track(state, protection.delete_backups_then_vm(
+                state, {**row, "tenant": actor.user.tenant}, backups, actor.user.username,
+            ))
+            result = "accepted_with_backups"
+            return {"accepted": True}
         upid = await state.pve.delete_vm(vmid, node)
         result = "accepted"
     except VmNotFound:

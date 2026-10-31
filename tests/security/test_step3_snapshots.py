@@ -1,40 +1,16 @@
 """スナップショットの認可、入力、上限、漏えいを確認する（REQ-301、REQ-307）。"""
 import json
-import time
 
 import pytest
 
 from tests.fakes import SECRET_NODE, SECRET_STORAGE, SECRET_UPID, fake_uuid
+from tests.security.conftest import ASSIGNED, MISSING, OTHER, OWN, settled, wait_for
 from vm_portal.config import REPO_ROOT
 from vm_portal.matrix import load_matrix
 from vm_portal.profile import MAX_SNAPSHOTS
 
-OWN, ASSIGNED, OTHER, MISSING = 9011, 9001, 9012, 9999
 SNAPSHOT_ID = "0123456789abcdef"
 FORBIDDEN = [SECRET_NODE, SECRET_STORAGE, SECRET_UPID, "UPID", "secret-digest", "snapname", '"node"', "vp0", "description"]
-
-
-@pytest.fixture
-def step3(db, fake_pve):
-    """carol（tenant-a、モード 3）が作成した VM と、他テナントの作成した VM を用意する。"""
-    db.set_tenant_mode("tenant-a", 3)
-    db.set_tenant_mode("tenant-b", 3)
-    db.set_user_roles("bob", ["step3-manager"])
-    a, b = db.tenant_id("tenant-a"), db.tenant_id("tenant-b")
-    for vmid, tenant_id, name in ((OWN, a, "own-vm"), (OTHER, b, "other-vm")):
-        fake_pve.vms[vmid] = {"name": name, "status": "stopped"}
-        db.assign_vm(vmid, tenant_id, fake_uuid(vmid))
-        db._execute("UPDATE vm_ownership SET origin = 'created', name = ? WHERE vmid = ?", (name, vmid))
-    return db
-
-
-def wait_for(condition, seconds=3):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        if condition():
-            return True
-        time.sleep(0.02)
-    return False
 
 
 def items(user, vmid=OWN):
@@ -43,10 +19,6 @@ def items(user, vmid=OWN):
 
 def create(user, name="before-update", vmid=OWN):
     return user.post(f"/api/vms/{vmid}/snapshots", json={"name": name})
-
-
-def settled(db, vmid=OWN):
-    return wait_for(lambda: db.operation(vmid) is None)
 
 
 REQUESTS = [

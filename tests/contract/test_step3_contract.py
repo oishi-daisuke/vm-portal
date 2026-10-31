@@ -7,7 +7,7 @@ import pytest
 from tests.live import free_test_vmids, ssh
 from vm_portal.config import REPO_ROOT
 from vm_portal.matrix import load_matrix
-from vm_portal.pve import PveError, task_succeeded, vm_identity
+from vm_portal.pve import PveError, has_unused_disk, task_started_at, task_succeeded, vm_identity
 
 pytestmark = pytest.mark.contract
 
@@ -120,3 +120,64 @@ def test_snapshot_lifecycle_with_portal_token(pve_factory, protected_vm):
     for name in ("vpcontracttwo", "vpcontractone"):
         wait_task(pve_factory, node, run(lambda pve: pve.delete_snapshot(vmid, node, name), pve_factory))
     assert snapshot_names(pve_factory, vmid, node) == []
+
+
+def backups_of(env, pve_factory, vmid, node):
+    return run(lambda pve: pve.list_backups(vmid, node, env["PORTAL_VM_STORAGE"]), pve_factory)
+
+
+def test_backup_restore_and_delete_with_portal_token(env, pve_factory, protected_vm):
+    vmid, node = protected_vm["vmid"], protected_vm["node"]
+    storage = env["PORTAL_VM_STORAGE"]
+    before = vm_identity(run(lambda pve: pve.vm_config(vmid, node=node), pve_factory))
+    wait_task(pve_factory, node, run(lambda pve: pve.create_snapshot(vmid, node, "vpbeforerestore"), pve_factory))
+    upid = run(lambda pve: pve.run_backup(vmid, node, storage), pve_factory)
+    wait_task(pve_factory, node, upid)
+    content = backups_of(env, pve_factory, vmid, node)
+    try:
+        assert len(content) == 1
+        # ポータルはタスクの開始時刻で新しいボリュームを見分ける
+        assert content[0]["ctime"] >= task_started_at(upid)
+        assert content[0]["size"] > 0
+        volid = content[0]["volid"]
+        wait_task(pve_factory, node, run(lambda pve: pve.restore_backup(vmid, node, volid), pve_factory))
+        config = run(lambda pve: pve.vm_config(vmid, node=node), pve_factory)
+        # 固有値は変わらず、スナップショットは消える
+        assert vm_identity(config) == before
+        assert snapshot_names(pve_factory, vmid, node) == []
+    finally:
+        for item in backups_of(env, pve_factory, vmid, node):
+            wait_task(pve_factory, node, run(lambda pve: pve.delete_volume(node, item["volid"]), pve_factory))
+    assert backups_of(env, pve_factory, vmid, node) == []
+
+
+def test_restore_adopts_unreferenced_disk_as_unused(env, pve_factory, protected_vm):
+    """VM の削除で unused を拒否する理由。PVE の動作が変わったら見直す。"""
+    vmid, node = protected_vm["vmid"], protected_vm["node"]
+    storage = env["PORTAL_VM_STORAGE"]
+    wait_task(pve_factory, node, run(lambda pve: pve.run_backup(vmid, node, storage), pve_factory))
+    # テスト用の VM ID のフォルダの中にだけ作る
+    ssh(env, env["PVE_SSH_TARGET"], f"qemu-img create -f qcow2 /mnt/pve/{storage}/images/{vmid}/vm-{vmid}-disk-9.qcow2 16M >/dev/null")
+    try:
+        volid = backups_of(env, pve_factory, vmid, node)[0]["volid"]
+        wait_task(pve_factory, node, run(lambda pve: pve.restore_backup(vmid, node, volid), pve_factory))
+        assert has_unused_disk(run(lambda pve: pve.vm_config(vmid, node=node), pve_factory))
+    finally:
+        for item in backups_of(env, pve_factory, vmid, node):
+            wait_task(pve_factory, node, run(lambda pve: pve.delete_volume(node, item["volid"]), pve_factory))
+
+
+def test_vm_delete_leaves_backups_behind(env, pve_factory):
+    """VM の削除だけではバックアップは消えない。先に消す理由。"""
+    vmid = free_test_vmids(env)[0]
+    node = env["PORTAL_VM_NODES"].split(",")[0]
+    storage = env["PORTAL_VM_STORAGE"]
+    params = {"vmid": vmid, "name": "contract-purge", "memory": 256, "ostype": "other", "scsi0": f"{storage}:1,format=qcow2"}
+    wait_task(pve_factory, node, run(lambda pve: pve.create_vm(node, params), pve_factory))
+    wait_task(pve_factory, node, run(lambda pve: pve.run_backup(vmid, node, storage), pve_factory))
+    wait_task(pve_factory, node, run(lambda pve: pve.delete_vm(vmid, node), pve_factory))
+    try:
+        assert len(backups_of(env, pve_factory, vmid, node)) == 1
+    finally:
+        for item in backups_of(env, pve_factory, vmid, node):
+            wait_task(pve_factory, node, run(lambda pve: pve.delete_volume(node, item["volid"]), pve_factory))

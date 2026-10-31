@@ -225,6 +225,7 @@ class FakeAccess:
     def __init__(self, privileges=STEP3_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False, ha_held=None):
         self.held = frozenset(privileges)
         self.ha_held = {"Sys.Audit": 0, "Sys.Console": 0} if ha_held is None else ha_held
+        self.deleted_volumes = []
         self.existing = set(existing)
         self.unreachable = unreachable
         self.isos = isos
@@ -242,6 +243,9 @@ class FakeAccess:
 
     def ha_privileges(self):
         return self.ha_held
+
+    def delete_volume(self, volid):
+        self.deleted_volumes.append(volid)
 
     def vmids(self):
         return self.existing
@@ -282,6 +286,33 @@ def test_admin_cli_deletes_user_and_empty_tenant(db):
     admin.run(["tenant-delete", "tenant-b"], db, matrix, pve)
     assert db.user_by_name("bob") is None
     assert db.tenant_id("tenant-b") is None
+
+
+def test_admin_cli_sets_backup_quota_and_defaults_to_disk(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    tenant_id = db.tenant_id("tenant-a")
+    admin.run(["tenant-quota", "tenant-a", "--vms", "1", "--memory-mb", "512", "--disk-gb", "2"], db, matrix, pve)
+    assert db.backup_capacity(tenant_id)["limit_bytes"] == 2 * 1024**3
+    admin.run(["tenant-quota", "tenant-a", "--vms", "1", "--memory-mb", "512", "--disk-gb", "2", "--backup-gb", "5"], db, matrix, pve)
+    assert db.backup_capacity(tenant_id)["limit_bytes"] == 5 * 1024**3
+
+
+def test_admin_cli_cannot_unassign_vm_with_backups_until_purged(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    tenant_id = db.tenant_id("tenant-a")
+    db.set_tenant_quota("tenant-a", 1, 512, 2)
+    problem, op = db.begin_backup(9001, tenant_id, fake_uuid(9001), "node", "carol", 3)
+    assert problem is None
+    assert db.finish_operation(op, True, {"volid": "nfs:backup/a.vma.zst", "size": 1, "ctime": 1})
+    with pytest.raises(SystemExit, match="関連するデータ"):
+        admin.run(["vm-unassign", "9001"], db, matrix, pve)
+    admin.run(["backup-purge", "9001"], db, matrix, pve)
+    assert pve.deleted_volumes == ["nfs:backup/a.vma.zst"]
+    admin.run(["vm-unassign", "9001"], db, matrix, pve)
+    with pytest.raises(SystemExit, match="対象がありません"):
+        admin.run(["backup-purge", "9001"], db, matrix, pve)
 
 
 # モード

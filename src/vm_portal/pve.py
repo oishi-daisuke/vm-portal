@@ -60,17 +60,29 @@ def has_infra_tag(config):
     return INFRA_TAG in re.split(r"[;,\s]+", str(config.get("tags", "")).lower())
 
 
+def task_started_at(upid):
+    """タスクの開始時刻を返す。UPID の 5 番目の欄は開始時刻の 16 進数。読めなければ None を返す。"""
+    fields = str(upid).split(":")
+    try:
+        return int(fields[4], 16)
+    except (IndexError, ValueError):
+        return None
+
+
 def created_by_task(config, upid):
-    """VM の作成時刻がタスクの開始より後か。UPID の 5 番目の欄は開始時刻の 16 進数。"""
+    """VM の作成時刻がタスクの開始より後か。"""
     created = re.search(r"(?:^|,)ctime=(\d+)", str(config.get("meta", "")))
     if not created:
         return False
-    fields = str(upid).split(":")
-    try:
-        started = int(fields[4], 16)
-    except (IndexError, ValueError):
+    started = task_started_at(upid)
+    if started is None:
         return True  # 開始時刻を読めない UPID は、他の照合に任せる
     return int(created.group(1)) >= started
+
+
+def has_unused_disk(config):
+    """リストアで取り込まれた、VM のものとは限らないディスクがあるか。"""
+    return any(re.fullmatch(r"unused\d+", key) for key in config)
 
 
 def task_succeeded(task):
@@ -179,6 +191,25 @@ class PveClient(PveHttp):
 
     async def rollback_snapshot(self, vmid, node, snapname):
         return await self._request("POST", f"/nodes/{node}/qemu/{vmid}/snapshot/{snapname}/rollback")
+
+    async def list_backups(self, vmid, node, storage):
+        return await self._request(
+            "GET", f"/nodes/{node}/storage/{storage}/content", params={"content": "backup", "vmid": vmid},
+        )
+
+    async def run_backup(self, vmid, node, storage):
+        """ここに挙げた値だけを渡す。タスクの UPID を返す。"""
+        return await self._request("POST", f"/nodes/{node}/vzdump", data={
+            "vmid": vmid, "storage": storage, "mode": "snapshot", "compress": "zstd", "remove": 0,
+        })
+
+    async def restore_backup(self, vmid, node, volid):
+        """停止中の同じ VM へ上書きする。タスクの UPID を返す。"""
+        return await self._request("POST", f"/nodes/{node}/qemu", data={"vmid": vmid, "archive": volid, "force": 1})
+
+    async def delete_volume(self, node, volid):
+        storage = volid.split(":", 1)[0]
+        return await self._request("DELETE", f"/nodes/{node}/storage/{storage}/content/{quote(volid, safe='')}")
 
     async def task_status(self, node, upid):
         return await self._request("GET", f"/nodes/{node}/tasks/{quote(upid, safe='')}/status")

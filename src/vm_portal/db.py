@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS tenants (
   vmid_max INTEGER,
   quota_vms INTEGER NOT NULL DEFAULT 0,
   quota_memory_mb INTEGER NOT NULL DEFAULT 0,
-  quota_disk_gb INTEGER NOT NULL DEFAULT 0
+  quota_disk_gb INTEGER NOT NULL DEFAULT 0,
+  quota_backup_gb INTEGER
 );
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY,
@@ -63,6 +64,16 @@ CREATE TABLE IF NOT EXISTS vm_snapshots (
   created_at REAL NOT NULL,
   state TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vm_backups (
+  id TEXT PRIMARY KEY,
+  vmid INTEGER NOT NULL REFERENCES vm_ownership(vmid),
+  tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+  vm_uuid TEXT NOT NULL,
+  volid TEXT,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL,
+  state TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS iso_catalog (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
@@ -108,6 +119,7 @@ ADDED_COLUMNS = [
     ("tenants", "quota_vms", "INTEGER NOT NULL DEFAULT 0"),
     ("tenants", "quota_memory_mb", "INTEGER NOT NULL DEFAULT 0"),
     ("tenants", "quota_disk_gb", "INTEGER NOT NULL DEFAULT 0"),
+    ("tenants", "quota_backup_gb", "INTEGER"),
     ("vm_ownership", "name", "TEXT NOT NULL DEFAULT ''"),
     ("vm_ownership", "origin", "TEXT NOT NULL DEFAULT 'assigned'"),
     ("vm_ownership", "state", "TEXT NOT NULL DEFAULT 'ready'"),
@@ -132,6 +144,10 @@ CREATED = "created"
 SNAPSHOT_CREATE = "snapshot.create"
 SNAPSHOT_DELETE = "snapshot.delete"
 SNAPSHOT_ROLLBACK = "snapshot.rollback"
+BACKUP_RUN = "backup.run"
+BACKUP_RESTORE = "backup.restore"
+BACKUP_DELETE = "backup.delete"
+GIB = 1024**3
 
 
 @dataclass(frozen=True)
@@ -230,6 +246,9 @@ class Database:
             "UPDATE tenants SET quota_vms = ?, quota_memory_mb = ?, quota_disk_gb = ? WHERE name = ?",
             (vms, memory_mb, disk_gb, name),
         )
+
+    def set_tenant_backup_quota(self, name, backup_gb):
+        return self._change("UPDATE tenants SET quota_backup_gb = ? WHERE name = ?", (backup_gb, name))
 
     def tenant_limits(self, tenant_id):
         """テナントの VM ID の範囲、上限、使用量を返す。作成中の VM も使用量に数える。"""
@@ -510,13 +529,71 @@ class Database:
 
         return self._begin(work), op
 
+    def begin_backup(self, vmid, tenant_id, vm_uuid, node, actor, limit):
+        """(問題の理由, 処理) を返す。サイズは完了後に分かるため、合計容量は開始の時点で確認する。"""
+        backup_id = secrets.token_hex(8)
+        op = self._new_operation(vmid, BACKUP_RUN, backup_id, node, actor)
+
+        def work(conn):
+            problem = self._claim(conn, vmid, op)
+            if problem:
+                return problem
+            used = conn.execute("SELECT count(*) AS n FROM vm_backups WHERE vmid = ?", (vmid,)).fetchone()["n"]
+            if used >= limit:
+                return "backup_limit"
+            capacity, total = self._backup_capacity(conn, tenant_id)
+            if total >= capacity:
+                return "backup_capacity"
+            conn.execute(
+                "INSERT INTO vm_backups (id, vmid, tenant_id, vm_uuid, created_at, state) VALUES (?, ?, ?, ?, ?, ?)",
+                (backup_id, vmid, tenant_id, vm_uuid, op["started_at"], CREATING),
+            )
+            return None
+
+        return self._begin(work), op
+
+    @staticmethod
+    def _backup_capacity(conn, tenant_id):
+        """(上限のバイト数, 使用量) を返す。上限の既定はテナントのディスク上限。"""
+        tenant = conn.execute(
+            "SELECT coalesce(quota_backup_gb, quota_disk_gb) AS gb FROM tenants WHERE id = ?", (tenant_id,)
+        ).fetchone()
+        used = conn.execute(
+            "SELECT coalesce(sum(size_bytes), 0) AS total FROM vm_backups WHERE tenant_id = ?", (tenant_id,)
+        ).fetchone()
+        return tenant["gb"] * GIB, used["total"]
+
+    def backup_capacity(self, tenant_id):
+        conn = self._connect()
+        try:
+            limit, used = self._backup_capacity(conn, tenant_id)
+            return {"limit_bytes": limit, "used_bytes": used}
+        finally:
+            conn.close()
+
+    def begin_backup_change(self, vmid, tenant_id, vm_uuid, backup_id, kind, node, actor):
+        """既存のバックアップのリストア、削除を記録する。(問題の理由, 処理) を返す。"""
+        op = self._new_operation(vmid, kind, backup_id, node, actor)
+
+        def work(conn):
+            problem = self._claim(conn, vmid, op)
+            if problem:
+                return problem
+            changed = conn.execute(
+                "UPDATE vm_backups SET state = ? WHERE id = ? AND vmid = ? AND tenant_id = ? AND vm_uuid = ? AND state = ?",
+                (DELETING if kind == BACKUP_DELETE else READY, backup_id, vmid, tenant_id, vm_uuid, READY),
+            ).rowcount
+            return None if changed else "not_found"
+
+        return self._begin(work), op
+
     def set_operation_task(self, op, upid):
         self._execute(
             "UPDATE vm_operations SET task_upid = ? WHERE vmid = ? AND op_id = ?", (upid, op["vmid"], op["op_id"])
         )
 
-    def finish_operation(self, op, succeeded):
-        """結果を反映する。管理者が先に片付けていれば False を返す。"""
+    def finish_operation(self, op, succeeded, backup=None):
+        """結果を反映する。管理者が先に片付けていれば False を返す。backup は完成したボリューム。"""
         conn = self._connect()
         try:
             with conn:
@@ -524,14 +601,15 @@ class Database:
                     "DELETE FROM vm_operations WHERE vmid = ? AND op_id = ?", (op["vmid"], op["op_id"])
                 ).rowcount
                 if removed:
-                    self._apply_result(conn, op["kind"], op["target_id"], succeeded)
+                    self._apply_result(conn, op, succeeded, backup)
                 return bool(removed)
         finally:
             conn.close()
 
     @staticmethod
-    def _apply_result(conn, kind, target_id, succeeded):
-        match kind:
+    def _apply_result(conn, op, succeeded, backup):
+        target_id = op["target_id"]
+        match op["kind"]:
             case "snapshot.create":
                 if succeeded:
                     conn.execute("UPDATE vm_snapshots SET state = ? WHERE id = ?", (READY, target_id))
@@ -542,6 +620,23 @@ class Database:
                     conn.execute("DELETE FROM vm_snapshots WHERE id = ?", (target_id,))
                 else:
                     conn.execute("UPDATE vm_snapshots SET state = ? WHERE id = ?", (READY, target_id))
+            case "backup.run":
+                if succeeded:
+                    conn.execute(
+                        "UPDATE vm_backups SET state = ?, volid = ?, size_bytes = ?, created_at = ? WHERE id = ?",
+                        (READY, backup["volid"], backup["size"], backup["ctime"], target_id),
+                    )
+                else:
+                    conn.execute("DELETE FROM vm_backups WHERE id = ?", (target_id,))
+            case "backup.delete":
+                if succeeded:
+                    conn.execute("DELETE FROM vm_backups WHERE id = ?", (target_id,))
+                else:
+                    conn.execute("UPDATE vm_backups SET state = ? WHERE id = ?", (READY, target_id))
+            case "backup.restore":
+                # リストアは VM のスナップショットを消す
+                if succeeded:
+                    conn.execute("DELETE FROM vm_snapshots WHERE vmid = ?", (op["vmid"],))
 
     def operation(self, vmid):
         rows = self._execute("SELECT * FROM vm_operations WHERE vmid = ?", (vmid,))
@@ -575,6 +670,36 @@ class Database:
     def forget_snapshots(self, snapshot_ids):
         for snapshot_id in snapshot_ids:
             self._execute("DELETE FROM vm_snapshots WHERE id = ? AND state = ?", (snapshot_id, READY))
+
+    # バックアップ
+    def backups(self, vmid, tenant_id, vm_uuid):
+        rows = self._execute(
+            "SELECT * FROM vm_backups WHERE vmid = ? AND tenant_id = ? AND vm_uuid = ? ORDER BY created_at, id",
+            (vmid, tenant_id, vm_uuid),
+        )
+        return [dict(row) for row in rows]
+
+    def backup(self, vmid, tenant_id, vm_uuid, backup_id):
+        rows = self._execute(
+            "SELECT * FROM vm_backups WHERE id = ? AND vmid = ? AND tenant_id = ? AND vm_uuid = ?",
+            (backup_id, vmid, tenant_id, vm_uuid),
+        )
+        return dict(rows[0]) if rows else None
+
+    def backups_of_vm(self, vmid):
+        """VM の固有値を問わず、VM ID に残るバックアップを返す。管理者の片付けに使う。"""
+        return [dict(row) for row in self._execute("SELECT * FROM vm_backups WHERE vmid = ?", (vmid,))]
+
+    def delete_backup(self, backup_id):
+        return self._change("DELETE FROM vm_backups WHERE id = ?", (backup_id,))
+
+    def forget_backups(self, backup_ids):
+        for backup_id in backup_ids:
+            self._execute("DELETE FROM vm_backups WHERE id = ? AND state = ?", (backup_id, READY))
+
+    def known_backup_volids(self, vmid):
+        rows = self._execute("SELECT volid FROM vm_backups WHERE vmid = ? AND volid IS NOT NULL", (vmid,))
+        return {row["volid"] for row in rows}
 
     # デスクトップ
     def bind_desktop(self, user_id, vmid):
