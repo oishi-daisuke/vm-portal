@@ -6,6 +6,7 @@ import yaml
 
 APPROVED = "approved"
 TOKEN = "portal-vm"
+HA_TOKEN = "portal-ha"
 
 
 class MatrixError(Exception):
@@ -19,6 +20,7 @@ class Matrix:
     capability_steps: dict[str, int]
     approved_steps: frozenset[int]
     token_privileges: dict[int, frozenset[str]]
+    ha_token_privileges: dict[int, frozenset[str]]
 
     def capabilities_for(self, roles, mode):
         """ロールが持つ capability のうち、モード以下のステップのものを返す。"""
@@ -32,11 +34,24 @@ class Matrix:
 
     def privileges_for_mode(self, mode):
         """モードで必要な PVE トークンの権限。"""
-        result = set()
-        for step, privileges in self.token_privileges.items():
-            if step <= mode:
-                result |= privileges
-        return frozenset(result)
+        return _cumulative(self.token_privileges, mode)
+
+    def ha_privileges_for_mode(self, mode):
+        """モードで必要な portal-ha トークンの権限。"""
+        return _cumulative(self.ha_token_privileges, mode)
+
+
+def _cumulative(by_step, mode):
+    result = set()
+    for step, privileges in by_step.items():
+        if step <= mode:
+            result |= privileges
+    return frozenset(result)
+
+
+def _token_privileges(data, token):
+    privileges = data.get("pve_tokens", {}).get(token, {}).get("privileges_by_step", {})
+    return {int(step): frozenset(values) for step, values in privileges.items()}
 
 
 def _expand(name, roles, seen=()):
@@ -66,11 +81,11 @@ def load_matrix(path):
         if unknown:
             raise MatrixError(f"未定義の capability です: {sorted(unknown)}")
         roles[name] = frozenset(expanded & enabled)
-    privileges = data.get("pve_tokens", {}).get(TOKEN, {}).get("privileges_by_step", {})
     return Matrix(
         pve_minimum=str(data["pve_minimum"]),
         roles=roles,
         capability_steps={name: cap["step"] for name, cap in capabilities.items()},
         approved_steps=approved_steps,
-        token_privileges={int(step): frozenset(values) for step, values in privileges.items()},
+        token_privileges=_token_privileges(data, TOKEN),
+        ha_token_privileges=_token_privileges(data, HA_TOKEN),
     )

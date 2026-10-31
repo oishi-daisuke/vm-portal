@@ -18,6 +18,22 @@ pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propaga
 
 モード 2 以上を提供する場合は、`.env` に `PORTAL_VM_NODES` と `PORTAL_VM_STORAGE` も設定します。
 
+モード 3 を提供する場合は、HA 専用のユーザーとトークンを作り、値を `.env` の `PVE_HA_TOKEN_ID` と `PVE_HA_TOKEN_SECRET` に保存します。`Sys.Console` を持つため、**ACL は必ず `--propagate 0` にします。** 継承があると、ノードのシェルの API まで呼べます。継承があるトークンでは、モード 3 に上げられません。
+
+```sh
+pveum role add VmPortalHA --privs "Sys.Audit,Sys.Console"
+pveum user add vm-portal-ha@pve
+pveum acl modify / --users vm-portal-ha@pve --roles VmPortalHA --propagate 0
+pveum user token add vm-portal-ha@pve portal-ha --privsep 1 --expire 0
+pveum acl modify / --tokens 'vm-portal-ha@pve!portal-ha' --roles VmPortalHA --propagate 0
+```
+
+動的配置は基盤側で設定します（REQ-306）。既存の設定を消さないよう、`pvesh get /cluster/options` で確認してから、他の項目も含めて指定します。
+
+```sh
+pvesh set /cluster/options --crs "ha=dynamic,ha-auto-rebalance=1"
+```
+
 ## VM の作成
 
 `.env` の `PORTAL_VMID` にテスト用の範囲の外の ID を指定して実行します。表示された IP アドレスを、`PORTAL_SSH_TARGET=ops@<IP アドレス>` として `.env` に追加します。
@@ -66,6 +82,8 @@ pveum role modify VmPortal --privs 上の出力
 ```
 
 モードを下げると、ポータルの動作は次の要求から変わります。PVE トークンに余分な権限が残る場合は CLI が知らせるので、最高モードに合わせて絞ります。
+
+モード 3 に上げる前に確認してください。最初の VM の HA を有効にすると、各ノードの watchdog が動き始め、クォーラムを失ったノードは自動で再起動します。1 テナントの操作がクラスタ全体に影響します。
 
 ## デスクトップ（モード 0）
 

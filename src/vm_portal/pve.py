@@ -88,7 +88,9 @@ def supports(version, minimum):
     return _version_tuple(version) >= _version_tuple(minimum)
 
 
-class PveClient:
+class PveHttp:
+    """PVE API への接続。呼べる API は派生クラスのメソッドに限る。"""
+
     def __init__(self, base_url, token_id, token_secret, ca_file=None, transport=None):
         self.base_url = base_url.rstrip("/")
         self._auth = f"PVEAPIToken={token_id}={token_secret}"
@@ -117,6 +119,17 @@ class PveClient:
         except (ValueError, KeyError) as error:
             raise PveError(f"{method} {path}: 応答を解釈できません") from error
 
+
+class PveHaClient(PveHttp):
+    """portal-ha トークンの窓口。Sys.Console を持つため、VM の操作と分ける。"""
+
+    async def privileges(self):
+        """トークンが / に持つ権限を {名前: 継承の有無} で返す。"""
+        permissions = await self._request("GET", "/access/permissions", params={"path": "/"})
+        return permissions.get("/", {})
+
+
+class PveClient(PveHttp):
     async def version(self):
         return (await self._request("GET", "/version"))["version"]
 

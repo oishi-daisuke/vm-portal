@@ -39,6 +39,7 @@ from .pve import (
     POWER_ACTIONS,
     PveClient,
     PveError,
+    PveHaClient,
     VmNotFound,
     created_by_task,
     has_infra_tag,
@@ -784,6 +785,26 @@ async def _check_token(state):
         logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(required - held))
     if held - required:
         logger.warning("PVE トークンに最高モード %s では不要な権限があります: %s", highest, sorted(held - required))
+    await _check_ha_token(state, highest)
+
+
+async def _check_ha_token(state, highest):
+    required = state.matrix.ha_privileges_for_mode(highest)
+    if not required:
+        return
+    if state.pve_ha is None:
+        logger.warning("portal-ha トークンが設定されていません。HA とアフィニティを使えません")
+        return
+    try:
+        held = await state.pve_ha.privileges()
+    except PveError:
+        logger.warning("portal-ha トークンの権限を確認できませんでした")
+        return
+    if required - set(held):
+        logger.warning("portal-ha トークンの権限が足りません: %s", sorted(required - set(held)))
+    # 継承があると、ノードのシェルの API まで呼べる
+    if any(held.values()):
+        logger.warning("portal-ha トークンの権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
 def _security_headers(response, settings):
@@ -797,12 +818,17 @@ def _security_headers(response, settings):
     response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
-def create_app(settings=None, pve=None, db=None):
+def create_app(settings=None, pve=None, db=None, pve_ha=None):
     settings = settings or Settings.from_env()
     matrix = load_matrix(settings.matrix_file)
     client = pve or PveClient(
         settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
     )
+    ha_client = pve_ha
+    if ha_client is None and settings.pve_ha_token_secret:
+        ha_client = PveHaClient(
+            settings.pve_api_url, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
+        )
 
     @asynccontextmanager
     async def lifespan(app):
@@ -815,12 +841,15 @@ def create_app(settings=None, pve=None, db=None):
         for task in list(app.state.background_tasks):
             task.cancel()
         await client.aclose()
+        if ha_client is not None:
+            await ha_client.aclose()
         app.state.password_pool.shutdown(wait=False)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.matrix = matrix
     app.state.pve = client
+    app.state.pve_ha = ha_client
     app.state.db = db or Database(settings.db_path)
     app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
     app.state.console_connections = {}

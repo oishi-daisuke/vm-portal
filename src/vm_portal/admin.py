@@ -11,7 +11,7 @@ from . import auth
 from .config import REPO_ROOT, Settings
 from .db import ASSIGNED, Database
 from .matrix import load_matrix
-from .pve import PveClient, PveError, VmNotFound, has_infra_tag, vm_disk_gb, vm_identity, vm_memory_mb
+from .pve import PveClient, PveError, PveHaClient, VmNotFound, has_infra_tag, vm_disk_gb, vm_identity, vm_memory_mb
 
 READ_ONLY_COMMANDS = {"tenant-list", "token-privileges"}
 ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
@@ -132,12 +132,25 @@ def _set_mode(args, db, matrix, pve):
                 f"PVE トークンの権限が足りません: {sorted(missing)}。"
                 f"先に token-privileges {args.mode} の内容を PVE のロールへ設定してください"
             )
+        _check_ha_token(matrix.ha_privileges_for_mode(args.mode), pve)
     if args.all:
         db.set_all_tenant_modes(args.mode)
     else:
         _require_change(db.set_tenant_mode(args.tenant, args.mode), args.tenant)
     _warn_excess_privileges(db, matrix, pve)
     return "all" if args.all else args.tenant, None if args.all else args.tenant, f"mode={args.mode}"
+
+
+def _check_ha_token(required, pve):
+    if not required:
+        return
+    held = pve.ha_privileges()
+    missing = required - set(held)
+    if missing:
+        raise SystemExit(f"portal-ha トークンの権限が足りません: {sorted(missing)}")
+    # 継承があると、ノードのシェルの API まで呼べる
+    if any(held.values()):
+        raise SystemExit("portal-ha トークンの権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
 def _warn_excess_privileges(db, matrix, pve):
@@ -200,6 +213,9 @@ def _apply(args, db, matrix, pve):
             return args.name, args.name, f"vms={args.vms},memory_mb={args.memory_mb},disk_gb={args.disk_gb}"
         case "token-privileges":
             print(",".join(sorted(matrix.privileges_for_mode(args.mode))))
+            ha_privileges = matrix.ha_privileges_for_mode(args.mode)
+            if ha_privileges:
+                print(f"portal-ha: {','.join(sorted(ha_privileges))}")
             return None
         case "user-add":
             _check_roles(matrix, args.role)
@@ -317,6 +333,25 @@ class PveAccess:
 
     def privileges(self):
         return self._call(lambda client, _settings: client.token_privileges())
+
+    def ha_privileges(self):
+        settings = Settings.from_env()
+        if not settings.pve_ha_token_secret:
+            raise SystemExit("環境変数 PVE_HA_TOKEN_SECRET がありません")
+
+        async def call():
+            client = PveHaClient(
+                settings.pve_api_url, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
+            )
+            try:
+                return await client.privileges()
+            finally:
+                await client.aclose()
+
+        try:
+            return asyncio.run(call())
+        except PveError as error:
+            raise SystemExit(f"PVE に問い合わせできません: {error}") from None
 
     def vmids(self):
         return self._call(lambda client, _settings: client.all_vmids())
