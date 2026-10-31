@@ -256,10 +256,9 @@ def test_negative_rule_cannot_exceed_node_count(login, ha, fake_pve):
     # settings_for のノードは 1 台
     carol = login("carol")
     enable(carol, OWN, SECOND)
-    fake_pve.calls.clear()
     response = create_rule(carol, affinity="negative")
     assert (response.status_code, response.json()) == (400, {"error": "too_many_vms"})
-    assert fake_pve.calls == []
+    assert ha.rule_of_vm(OWN) is None
 
 
 def test_negative_rule_within_node_count(login, ha, fake_pve):

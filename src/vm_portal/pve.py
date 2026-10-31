@@ -1,4 +1,6 @@
 """PVE API のクライアント。呼び出す API は権限マトリクスにあるものに限る。"""
+import hashlib
+import json
 import math
 import re
 import ssl
@@ -81,6 +83,16 @@ def created_by_task(config, upid):
     return int(created.group(1)) >= started
 
 
+def vm_config_digest(config):
+    """利用者が巻き戻せる設定の要約。ポータルは作成後に設定を変えないため、違えば管理者が変えている。"""
+    networks = {
+        key: re.findall(r"(?:bridge|tag)=[^,]+", str(value))
+        for key, value in config.items() if re.fullmatch(r"net\d+", key)
+    }
+    summary = [networks, vm_memory_mb(config), str(config.get("cores", "")), vm_disk_gb(config)]
+    return hashlib.sha256(json.dumps(summary, sort_keys=True).encode()).hexdigest()
+
+
 def has_unused_disk(config):
     """リストアで取り込まれた、VM のものとは限らないディスクがあるか。"""
     return any(re.fullmatch(r"unused\d+", key) for key in config)
@@ -150,11 +162,15 @@ class PveHaClient(PveHttp):
         await self._request("POST", "/cluster/ha/resources", data={"sid": f"vm:{vmid}", "state": state})
 
     async def disable_ha(self, vmid):
-        await self._request("DELETE", f"/cluster/ha/resources/vm:{vmid}")
+        # purge は既定で有効で、管理者のルールからも VM を外してしまう
+        await self._request("DELETE", f"/cluster/ha/resources/vm:{vmid}", params={"purge": 0})
+
+    async def affinity_rules(self):
+        rules = await self._request("GET", "/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
+        return [rule for rule in rules if rule.get("type") == RESOURCE_AFFINITY]
 
     async def affinity_rule_ids(self):
-        rules = await self._request("GET", "/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
-        return {rule["rule"] for rule in rules if rule.get("type") == RESOURCE_AFFINITY}
+        return {rule["rule"] for rule in await self.affinity_rules()}
 
     @staticmethod
     def _rule_body(affinity, vmids):

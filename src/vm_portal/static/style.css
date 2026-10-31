@@ -117,7 +117,7 @@ th { font-size: 0.8125rem; font-weight: 600; color: var(--muted); }
 td.vm-id { font-variant-numeric: tabular-nums; }
 
 .status-running { color: var(--ok); font-weight: 600; }
-.status-stopped, .status-paused, .status-unknown, .status-creating, .status-deleting, .status-restoring { color: var(--muted); }
+.status-stopped, .status-paused, .status-unknown, .status-creating, .status-deleting, .status-restoring, .status-restore_failed { color: var(--muted); }
 .actions { display: flex; gap: 6px; align-items: center; }
 
 .spaced { margin-top: 32px; }

@@ -7,6 +7,7 @@ const ERRORS = {
   backup_limit: "バックアップの上限に達しています。不要なものを削除してください。",
   backup_capacity: "バックアップの合計容量の上限に達しています。不要なものを削除してください。",
   must_be_stopped: "停止してから実行してください。",
+  config_changed: "作成した後で管理者が設定を変更しているため、戻せません。管理者に連絡してください。",
   in_rule: "アフィニティのルールに含まれています。先にルールから外してください。",
   ha_required: "HA が有効な仮想マシンだけを選べます。",
   already_in_rule: "選んだ仮想マシンの一部は、別のルールに含まれています。",
@@ -14,7 +15,7 @@ const ERRORS = {
   not_configured: "設定が完了していません。管理者に連絡してください。",
   invalid_request: "入力内容を確認してください。",
 };
-const STATE_LABELS = { ready: "完了", creating: "処理中", deleting: "削除中" };
+const STATE_LABELS = { ready: "完了", creating: "処理中", deleting: "削除中", missing: "見つかりません" };
 const AFFINITY_LABELS = { positive: "同じ場所に置く", negative: "別の場所に分ける" };
 const REFRESH_MS = 3000;
 
@@ -125,6 +126,7 @@ function renderBackups(body) {
   $("backup-usage").textContent = `${body.items.length} / ${body.limit} 個。テナント全体の合計 ${formatBytes(used)} / ${formatBytes(limit)}`;
   $("backup-rows").replaceChildren(...body.items.map((item) => {
     const ready = item.state === "ready" && !body.busy;
+    const removable = ["ready", "missing"].includes(item.state) && !body.busy;
     const actions = [];
     if (can("vm.backup.restore")) {
       actions.push(button("リストア", () => {
@@ -136,7 +138,7 @@ function renderBackups(body) {
       actions.push(button("削除", () => {
         if (!confirm("バックアップを削除します。元に戻せません。")) return;
         act("DELETE", `${base}/${item.id}`, null, "削除を受け付けました。", "削除に失敗しました。");
-      }, { disabled: !ready, danger: true }));
+      }, { disabled: !removable, danger: true }));
     }
     return row([formatTime(item.created_at), item.state === "ready" ? formatBytes(item.size_bytes) : "-", STATE_LABELS[item.state] || ""], actions);
   }));

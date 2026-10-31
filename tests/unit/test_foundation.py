@@ -296,6 +296,11 @@ def test_admin_cli_sets_backup_quota_and_defaults_to_disk(db):
     assert db.backup_capacity(tenant_id)["limit_bytes"] == 2 * 1024**3
     admin.run(["tenant-quota", "tenant-a", "--vms", "1", "--memory-mb", "512", "--disk-gb", "2", "--backup-gb", "5"], db, matrix, pve)
     assert db.backup_capacity(tenant_id)["limit_bytes"] == 5 * 1024**3
+    # 省略しても、絞った値は戻らない
+    admin.run(["tenant-quota", "tenant-a", "--vms", "2", "--memory-mb", "512", "--disk-gb", "2"], db, matrix, pve)
+    assert db.backup_capacity(tenant_id)["limit_bytes"] == 5 * 1024**3
+    admin.run(["tenant-quota", "tenant-a", "--vms", "2", "--memory-mb", "512", "--disk-gb", "2", "--backup-default"], db, matrix, pve)
+    assert db.backup_capacity(tenant_id)["limit_bytes"] == 2 * 1024**3
 
 
 def test_admin_cli_cannot_unassign_vm_with_backups_until_purged(db):
@@ -313,6 +318,36 @@ def test_admin_cli_cannot_unassign_vm_with_backups_until_purged(db):
     admin.run(["vm-unassign", "9001"], db, matrix, pve)
     with pytest.raises(SystemExit, match="対象がありません"):
         admin.run(["backup-purge", "9001"], db, matrix, pve)
+
+
+def test_admin_cli_purge_refuses_running_operation_and_supports_record_only(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    tenant_id = db.tenant_id("tenant-a")
+    db.set_tenant_quota("tenant-a", 1, 512, 2)
+    problem, op = db.begin_backup(9001, tenant_id, fake_uuid(9001), "node", "carol", 3)
+    assert problem is None
+    assert db.finish_operation(op, True, {"volid": "nfs:backup/a.vma.zst", "size": 1, "ctime": 1})
+    problem, restore = db.begin_backup_change(9001, tenant_id, fake_uuid(9001), op["target_id"], "backup.restore", "node", "carol")
+    assert problem is None
+    with pytest.raises(SystemExit, match="処理を実行中"):
+        admin.run(["backup-purge", "9001"], db, matrix, pve)
+    assert pve.deleted_volumes == []
+    assert db.finish_operation(restore, True)
+    admin.run(["backup-purge", "9001", "--record-only"], db, matrix, pve)
+    assert pve.deleted_volumes == []
+    assert db.backups_of_vm(9001) == []
+
+
+def test_admin_cli_clears_restore_failure(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    db.mark_restore_failed(9001)
+    assert db.owned_vm(db.tenant_id("tenant-a"), 9001)["restore_failed"] == 1
+    admin.run(["vm-restore-clear", "9001"], db, matrix, pve)
+    assert db.owned_vm(db.tenant_id("tenant-a"), 9001)["restore_failed"] == 0
+    with pytest.raises(SystemExit, match="対象がありません"):
+        admin.run(["vm-restore-clear", "9001"], db, matrix, pve)
 
 
 def test_admin_cli_clears_rule_record_before_unassign(db, capsys):

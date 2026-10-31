@@ -39,7 +39,8 @@ CREATE TABLE IF NOT EXISTS vm_ownership (
   memory_mb INTEGER NOT NULL DEFAULT 0,
   disk_gb INTEGER NOT NULL DEFAULT 0,
   reservation TEXT NOT NULL DEFAULT '',
-  task_upid TEXT
+  task_upid TEXT,
+  restore_failed INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS user_desktops (
   user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -62,7 +63,8 @@ CREATE TABLE IF NOT EXISTS vm_snapshots (
   snapname TEXT NOT NULL,
   display_name TEXT NOT NULL,
   created_at REAL NOT NULL,
-  state TEXT NOT NULL
+  state TEXT NOT NULL,
+  config_digest TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS vm_backups (
   id TEXT PRIMARY KEY,
@@ -72,7 +74,8 @@ CREATE TABLE IF NOT EXISTS vm_backups (
   volid TEXT,
   size_bytes INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL,
-  state TEXT NOT NULL
+  state TEXT NOT NULL,
+  config_digest TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS affinity_rules (
   id TEXT PRIMARY KEY,
@@ -138,6 +141,9 @@ ADDED_COLUMNS = [
     ("vm_ownership", "disk_gb", "INTEGER NOT NULL DEFAULT 0"),
     ("vm_ownership", "reservation", "TEXT NOT NULL DEFAULT ''"),
     ("vm_ownership", "task_upid", "TEXT"),
+    ("vm_ownership", "restore_failed", "INTEGER NOT NULL DEFAULT 0"),
+    ("vm_snapshots", "config_digest", "TEXT NOT NULL DEFAULT ''"),
+    ("vm_backups", "config_digest", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 OWNERSHIP_SELECT = (
@@ -158,6 +164,7 @@ BACKUP_RUN = "backup.run"
 BACKUP_RESTORE = "backup.restore"
 BACKUP_DELETE = "backup.delete"
 RESTORING = "restoring"
+RESTORE_FAILED = "restore_failed"
 GIB = 1024**3
 
 
@@ -502,7 +509,7 @@ class Database:
             "node": node, "actor": actor, "started_at": time.time(), "task_upid": None,
         }
 
-    def begin_snapshot(self, vmid, vm_uuid, display_name, node, actor, limit):
+    def begin_snapshot(self, vmid, vm_uuid, display_name, node, actor, limit, config_digest=""):
         """(問題の理由, 処理, スナップショットの行) を返す。"""
         snapshot_id = secrets.token_hex(8)
         op = self._new_operation(vmid, SNAPSHOT_CREATE, snapshot_id, node, actor)
@@ -516,9 +523,9 @@ class Database:
             if used >= limit:
                 return "snapshot_limit"
             conn.execute(
-                "INSERT INTO vm_snapshots (id, vmid, vm_uuid, snapname, display_name, created_at, state) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (snapshot_id, vmid, vm_uuid, snapname, display_name, op["started_at"], CREATING),
+                "INSERT INTO vm_snapshots (id, vmid, vm_uuid, snapname, display_name, created_at, state, config_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (snapshot_id, vmid, vm_uuid, snapname, display_name, op["started_at"], CREATING, config_digest),
             )
             return None
 
@@ -540,8 +547,8 @@ class Database:
 
         return self._begin(work), op
 
-    def begin_backup(self, vmid, tenant_id, vm_uuid, node, actor, limit):
-        """(問題の理由, 処理) を返す。サイズは完了後に分かるため、合計容量は開始の時点で確認する。"""
+    def begin_backup(self, vmid, tenant_id, vm_uuid, node, actor, limit, config_digest=""):
+        """(問題の理由, 処理) を返す。サイズは完了後に分かるため、実行中の分は VM のディスク容量で予約する。"""
         backup_id = secrets.token_hex(8)
         op = self._new_operation(vmid, BACKUP_RUN, backup_id, node, actor)
 
@@ -553,11 +560,17 @@ class Database:
             if used >= limit:
                 return "backup_limit"
             capacity, total = self._backup_capacity(conn, tenant_id)
-            if total >= capacity:
+            reserved = conn.execute(
+                "SELECT coalesce(sum(o.disk_gb), 0) AS gb FROM vm_backups b JOIN vm_ownership o ON o.vmid = b.vmid "
+                "WHERE b.tenant_id = ? AND b.state = ?",
+                (tenant_id, CREATING),
+            ).fetchone()["gb"]
+            if total + reserved * GIB >= capacity:
                 return "backup_capacity"
             conn.execute(
-                "INSERT INTO vm_backups (id, vmid, tenant_id, vm_uuid, created_at, state) VALUES (?, ?, ?, ?, ?, ?)",
-                (backup_id, vmid, tenant_id, vm_uuid, op["started_at"], CREATING),
+                "INSERT INTO vm_backups (id, vmid, tenant_id, vm_uuid, created_at, state, config_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (backup_id, vmid, tenant_id, vm_uuid, op["started_at"], CREATING, config_digest),
             )
             return None
 
@@ -668,6 +681,16 @@ class Database:
         )
         return [dict(row) for row in rows]
 
+    def vm_uuid(self, vmid):
+        rows = self._execute("SELECT vm_uuid FROM vm_ownership WHERE vmid = ?", (vmid,))
+        return rows[0]["vm_uuid"] if rows else None
+
+    def mark_restore_failed(self, vmid):
+        self._execute("UPDATE vm_ownership SET restore_failed = 1 WHERE vmid = ?", (vmid,))
+
+    def clear_restore_failed(self, vmid):
+        return self._change("UPDATE vm_ownership SET restore_failed = 0 WHERE vmid = ? AND restore_failed = 1", (vmid,))
+
     def clear_operation(self, vmid):
         """結果が分からない処理を、管理者の確認のあとで片付ける。依頼は失敗として扱う。"""
         op = self.operation(vmid)
@@ -711,10 +734,6 @@ class Database:
 
     def delete_backup(self, backup_id):
         return self._change("DELETE FROM vm_backups WHERE id = ?", (backup_id,))
-
-    def forget_backups(self, backup_ids):
-        for backup_id in backup_ids:
-            self._execute("DELETE FROM vm_backups WHERE id = ? AND state = ?", (backup_id, READY))
 
     def known_backup_volids(self, vmid):
         rows = self._execute("SELECT volid FROM vm_backups WHERE vmid = ? AND volid IS NOT NULL", (vmid,))

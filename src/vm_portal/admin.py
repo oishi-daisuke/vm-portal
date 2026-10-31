@@ -11,7 +11,17 @@ from . import auth
 from .config import REPO_ROOT, Settings
 from .db import ASSIGNED, Database
 from .matrix import load_matrix
-from .pve import PveClient, PveError, PveHaClient, VmNotFound, has_infra_tag, vm_disk_gb, vm_identity, vm_memory_mb
+from .pve import (
+    PveClient,
+    PveError,
+    PveHaClient,
+    VmNotFound,
+    has_infra_tag,
+    task_succeeded,
+    vm_disk_gb,
+    vm_identity,
+    vm_memory_mb,
+)
 
 READ_ONLY_COMMANDS = {"tenant-list", "token-privileges"}
 ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
@@ -52,7 +62,9 @@ def _parser():
     quota.add_argument("--vms", type=int, required=True)
     quota.add_argument("--memory-mb", type=int, required=True)
     quota.add_argument("--disk-gb", type=int, required=True)
-    quota.add_argument("--backup-gb", type=int)
+    backup_quota = quota.add_mutually_exclusive_group()
+    backup_quota.add_argument("--backup-gb", type=int)
+    backup_quota.add_argument("--backup-default", action="store_true")
     commands.add_parser("token-privileges").add_argument("mode", type=int)
     user = commands.add_parser("user-add")
     user.add_argument("username")
@@ -70,7 +82,10 @@ def _parser():
     assign.add_argument("--tenant", required=True)
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
     commands.add_parser("vm-operation-clear").add_argument("vmid", type=int)
-    commands.add_parser("backup-purge").add_argument("vmid", type=int)
+    purge = commands.add_parser("backup-purge")
+    purge.add_argument("vmid", type=int)
+    purge.add_argument("--record-only", action="store_true")
+    commands.add_parser("vm-restore-clear").add_argument("vmid", type=int)
     commands.add_parser("vm-rule-clear").add_argument("vmid", type=int)
     desktop = commands.add_parser("desktop-bind")
     desktop.add_argument("username")
@@ -186,7 +201,8 @@ def _apply(args, db, matrix, pve):
             for tenant in db.tenants():
                 print(
                     f"{tenant['name']} mode={tenant['mode']} range={tenant['vmid_min']}-{tenant['vmid_max']} "
-                    f"quota=vms:{tenant['quota_vms']},memory_mb:{tenant['quota_memory_mb']},disk_gb:{tenant['quota_disk_gb']}"
+                    f"quota=vms:{tenant['quota_vms']},memory_mb:{tenant['quota_memory_mb']},disk_gb:{tenant['quota_disk_gb']},"
+                    f"backup_gb:{'disk' if tenant['quota_backup_gb'] is None else tenant['quota_backup_gb']}"
                 )
             return None
         case "tenant-mode":
@@ -214,10 +230,12 @@ def _apply(args, db, matrix, pve):
             if min(args.vms, args.memory_mb, args.disk_gb, args.backup_gb or 0) < 0:
                 raise SystemExit("クォータは 0 以上にしてください")
             _require_change(db.set_tenant_quota(args.name, args.vms, args.memory_mb, args.disk_gb), args.name)
-            # 省略したら、バックアップの合計容量はディスク上限と同じ値のままにする
-            db.set_tenant_backup_quota(args.name, args.backup_gb)
+            # 省略したら変えない。既定（ディスク上限と同じ値）へ戻すには --backup-default を使う
+            if args.backup_gb is not None or args.backup_default:
+                db.set_tenant_backup_quota(args.name, args.backup_gb)
             return args.name, args.name, (
-                f"vms={args.vms},memory_mb={args.memory_mb},disk_gb={args.disk_gb},backup_gb={args.backup_gb}"
+                f"vms={args.vms},memory_mb={args.memory_mb},disk_gb={args.disk_gb},"
+                f"backup_gb={'default' if args.backup_default else args.backup_gb}"
             )
         case "token-privileges":
             print(",".join(sorted(matrix.privileges_for_mode(args.mode))))
@@ -260,11 +278,18 @@ def _apply(args, db, matrix, pve):
         case "backup-purge":
             backups = db.backups_of_vm(args.vmid)
             _require_change(backups, args.vmid)
+            # 実行中のリストアが使うボリュームを消さない
+            if db.operation(args.vmid):
+                raise SystemExit(f"処理を実行中です: {args.vmid}")
             for backup in backups:
-                if backup["volid"]:
+                # --record-only はすでに実体がないときに使う
+                if backup["volid"] and not args.record_only:
                     pve.delete_volume(backup["volid"])
                 db.delete_backup(backup["id"])
             return f"vm:{args.vmid}", None, f"deleted={len(backups)}"
+        case "vm-restore-clear":
+            _require_change(db.clear_restore_failed(args.vmid), args.vmid)
+            return f"vm:{args.vmid}", None, "ok"
         case "vm-rule-clear":
             rule = db.rule_of_vm(args.vmid)
             _require_change(rule, args.vmid)
@@ -382,7 +407,20 @@ class PveAccess:
         return self._call(lambda client, _settings: client.all_vmids())
 
     def delete_volume(self, volid):
-        return self._call(lambda client, settings: client.delete_volume(settings.vm_nodes[0], volid))
+        """削除の完了まで待つ。失敗したら記録を消さないよう、終了する。"""
+        async def call(client, settings):
+            node = settings.vm_nodes[0]
+            upid = await client.delete_volume(node, volid)
+            for _ in range(60):
+                task = await client.task_status(node, upid)
+                if task.get("status") == "stopped":
+                    if not task_succeeded(task):
+                        raise SystemExit(f"ボリュームを削除できませんでした: {volid}")
+                    return
+                await asyncio.sleep(2)
+            raise SystemExit(f"ボリュームの削除が終わりません: {volid}")
+
+        self._call(call)
 
     def iso_exists(self, volid):
         return self._call(lambda client, settings: client.iso_exists(settings.vm_nodes[0], volid))

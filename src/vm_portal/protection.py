@@ -1,18 +1,30 @@
 """ステップ3の経路。対象はポータルで作成した VM だけで、VM ごとに同時に 1 件の処理だけを動かす。"""
 import asyncio
 import logging
-import time
 import secrets
+import sqlite3
+import time
 from typing import Annotated, Literal
 
 from fastapi import Path as FastApiPath
 from fastapi import Request
 from pydantic import Field
 
-from .app import ApiError, StrictModel, VmId, _finish_delete, _own_vm_or_404, _track, _verify_identity, client_ip, routes
+from .app import (
+    ApiError,
+    StrictModel,
+    VmId,
+    _audit_denial,
+    _finish_delete,
+    _own_vm_or_404,
+    _track,
+    _verify_identity,
+    client_ip,
+    routes,
+)
 from .db import BACKUP_DELETE, BACKUP_RESTORE, BACKUP_RUN, CREATED, READY, SNAPSHOT_DELETE, SNAPSHOT_ROLLBACK
 from .profile import MAX_BACKUPS, MAX_SNAPSHOTS
-from .pve import PveError, VmNotFound, task_started_at, task_succeeded, vm_identity
+from .pve import PveError, VmNotFound, task_started_at, task_succeeded, vm_config_digest, vm_identity
 
 logger = logging.getLogger("vm_portal")
 
@@ -102,12 +114,26 @@ async def _watch_operation(state, op):
                         logger.warning("完成したバックアップを特定できません: %s", op["vmid"])
                 finished = state.db.finish_operation(op, succeeded, backup)
                 audit(result if finished else "abandoned")
+                if finished and op["kind"] == BACKUP_RESTORE and not succeeded:
+                    await _record_failed_restore(state, op)
                 return
-        except PveError:
-            pass  # PVE に聞けない間は結果が分からないため、処理を残す
+        except (PveError, sqlite3.Error):
+            pass  # 結果を確かめられない、または記録できない間は、処理を残して再試行する
         await asyncio.sleep(state.settings.vm_poll_seconds)
     # 処理は残し、ポータルの再起動で確認を再開する
     audit("timeout")
+
+
+async def _record_failed_restore(state, op):
+    """失敗で VM の固有値が消えていれば、管理者が回復するまで一覧に残す。"""
+    vmid = op["vmid"]
+    try:
+        identity = vm_identity(await state.pve.vm_config(vmid, node=op["node"]))
+    except PveError:
+        identity = None
+    if identity != state.db.vm_uuid(vmid):
+        state.db.mark_restore_failed(vmid)
+        logger.warning("リストアに失敗して、VM を確認できません: %s", vmid)
 
 
 def _backup_storage(state):
@@ -127,7 +153,9 @@ async def _find_new_backup(state, op):
         item for item in content
         if item.get("vmid") == op["vmid"] and item["volid"] not in known and item.get("ctime", 0) >= started
     ]
-    return found[0] if len(found) == 1 else None
+    if len(found) != 1:
+        return None
+    return {"volid": found[0]["volid"], "size": found[0].get("size", 0), "ctime": found[0].get("ctime", started)}
 
 
 def resume_operations(state):
@@ -180,7 +208,7 @@ async def create_snapshot(vmid: VmId, body: SnapshotRequest, request: Request):
     try:
         config, node = await _identity_and_node(state, actor, vmid)
         problem, op, snapname = state.db.begin_snapshot(
-            vmid, vm_identity(config), body.name, node, actor.user.username, MAX_SNAPSHOTS,
+            vmid, vm_identity(config), body.name, node, actor.user.username, MAX_SNAPSHOTS, vm_config_digest(config),
         )
         if problem:
             result = problem
@@ -210,6 +238,10 @@ async def _change_snapshot(request, vmid, snapshot_id, kind, must_be_stopped, ma
         if snapshot is None:
             result = "not_found"
             raise ApiError(404, "not_found")
+        # 管理者が変えた設定（隔離のためのネットワークなど）を、利用者の操作で元に戻させない
+        if kind == SNAPSHOT_ROLLBACK and snapshot["config_digest"] != vm_config_digest(config):
+            result = "config_changed"
+            raise ApiError(409, "config_changed")
         if must_be_stopped and (await state.pve.vm_status(vmid, node=node)).get("status") != "stopped":
             result = "must_be_stopped"
             raise ApiError(409, "must_be_stopped")
@@ -243,8 +275,11 @@ async def rollback_snapshot(vmid: VmId, snapshot_id: ItemId, request: Request):
     )
 
 
-def _public_backup(row):
-    return {"id": row["id"], "created_at": int(row["created_at"]), "size_bytes": row["size_bytes"], "state": row["state"]}
+def _public_backup(row, missing=False):
+    return {
+        "id": row["id"], "created_at": int(row["created_at"]), "size_bytes": row["size_bytes"],
+        "state": "missing" if missing else row["state"],
+    }
 
 
 @routes.secured("GET", "/api/vms/{vmid}/backups", "vm.backup.read")
@@ -267,11 +302,9 @@ async def list_backups(vmid: VmId, request: Request):
     rows = state.db.backups(vmid, tenant_id, vm_identity(config))
     content = await state.pve.list_backups(vmid, node, _backup_storage(state))
     present = {item.get("volid") for item in content}
-    # 管理者が消したものは数えない。PVE にあっても記録のないものは見せない
-    missing = [row["id"] for row in rows if row["state"] == READY and row["volid"] not in present]
-    state.db.forget_backups(missing)
+    # PVE にあっても記録のないものは見せない。一覧にないだけでは消えたと確定できないため、記録と使用量は残す
     return {
-        "items": [_public_backup(row) for row in rows if row["id"] not in missing],
+        "items": [_public_backup(row, row["state"] == READY and row["volid"] not in present) for row in rows],
         "limit": MAX_BACKUPS,
         "busy": state.db.operation(vmid) is not None,
         "capacity": state.db.backup_capacity(tenant_id),
@@ -290,6 +323,7 @@ async def run_backup(vmid: VmId, request: Request):
         config, node = await _identity_and_node(state, actor, vmid)
         problem, op = state.db.begin_backup(
             vmid, actor.user.tenant_id, vm_identity(config), node, actor.user.username, MAX_BACKUPS,
+            vm_config_digest(config),
         )
         if problem:
             result = problem
@@ -319,6 +353,10 @@ async def _change_backup(request, vmid, backup_id, kind, must_be_stopped, make_c
         if backup is None or not backup["volid"]:
             result = "not_found"
             raise ApiError(404, "not_found")
+        # 管理者が変えた設定（隔離のためのネットワークなど）を、利用者の操作で元に戻させない
+        if kind == BACKUP_RESTORE and backup["config_digest"] != vm_config_digest(config):
+            result = "config_changed"
+            raise ApiError(409, "config_changed")
         if must_be_stopped and (await state.pve.vm_status(vmid, node=node)).get("status") != "stopped":
             result = "must_be_stopped"
             raise ApiError(409, "must_be_stopped")
@@ -375,19 +413,23 @@ async def delete_backups_then_vm(state, row, backups, actor_name):
         state.db.audit(actor_name, "vm.delete", result, tenant=row["tenant"], target=f"vm:{vmid}")
 
     try:
-        content = await state.pve.list_backups(vmid, node, _backup_storage(state))
-        present = {item.get("volid") for item in content}
         for backup in backups:
-            if backup["volid"] in present and not await _wait_task(
-                state, node, await state.pve.delete_volume(node, backup["volid"]),
-            ):
+            # 一覧にないだけでは消えたと確定できないため、必ず依頼する
+            if not await _wait_task(state, node, await state.pve.delete_volume(node, backup["volid"])):
                 stop("backup_delete_failed")
                 return
             state.db.delete_backup(backup["id"])
-        upid = await state.pve.delete_vm(vmid, node)
-    except PveError:
+            state.db.audit(actor_name, "vm.backup.delete", "ok", tenant=row["tenant"], target=f"vm:{vmid}")
+    except (PveError, sqlite3.Error):
         stop("backup_delete_failed")
         return
+    try:
+        upid = await state.pve.delete_vm(vmid, node)
+    except PveError as error:
+        if error.definitive:
+            stop("vm_delete_failed")
+            return
+        upid = None  # 処理された可能性がある。VM の有無を確かめ続ける
     state.db.set_task(vmid, reservation, upid)
     await _finish_delete(state, {**row, "task_upid": upid}, actor_name)
 
@@ -404,7 +446,12 @@ async def read_ha(vmid: VmId, request: Request):
     state = request.app.state
     ha = _ha_client(state)
     try:
-        if not _is_restoring(state, vmid):
+        if _is_restoring(state, vmid):
+            # リストアの間は固有値が消える。別の固有値なら、別の VM に入れ替わっている
+            identity = vm_identity(await state.pve.vm_config(vmid))
+            if identity not in (None, state.db.vm_uuid(vmid)):
+                raise VmNotFound(vmid)
+        else:
             await _verify_identity(state, actor.user.tenant_id, vmid)
     except VmNotFound:
         raise ApiError(404, "not_found") from None
@@ -433,7 +480,7 @@ async def write_ha(vmid: VmId, body: HaRequest, request: Request):
                 status = (await state.pve.vm_status(vmid)).get("status")
                 await ha.enable_ha(vmid, "stopped" if status == "stopped" else "started")
             elif enabled and not body.enabled:
-                if state.db.rule_of_vm(vmid):
+                if state.db.rule_of_vm(vmid) or await _in_other_rule(state, actor.user.tenant_id, [vmid]):
                     result = "in_rule"
                     raise ApiError(409, "in_rule")
                 await ha.disable_ha(vmid)
@@ -454,6 +501,17 @@ async def _forget_stale_rules(state, tenant_id):
             state.db.delete_rule(rule["id"])
 
 
+async def _in_other_rule(state, tenant_id, vmids, rule_id=None):
+    """ポータルの記録にないルール（管理者が作ったもの）が VM を含むか。
+    矛盾するルールは PVE で無効になり、そのルールの他の VM にも影響する。"""
+    mine = {rule["id"] for rule in state.db.rules(tenant_id)}
+    wanted = {f"vm:{vmid}" for vmid in vmids}
+    for rule in await state.pve_ha.affinity_rules():
+        if rule["rule"] not in mine and rule["rule"] != rule_id and wanted & set(rule.get("resources", "").split(",")):
+            return True
+    return False
+
+
 def _public_rule(rule):
     return {"id": rule["id"], "vmids": rule["vmids"], "affinity": rule["affinity"]}
 
@@ -472,9 +530,6 @@ def _check_rule_shape(state, body):
     """PVE へ問い合わせる前に、入力だけで分かる問題を拒否する。"""
     if len(set(body.vmids)) != len(body.vmids):
         raise ApiError(400, "invalid_request")
-    # negative のルールはノードより多い VM を分けられず、PVE で無効になる
-    if body.affinity == "negative" and len(body.vmids) > len(state.settings.vm_nodes):
-        raise ApiError(400, "too_many_vms")
 
 
 async def _check_rule_vms(request, body, rule_id=None):
@@ -483,6 +538,9 @@ async def _check_rule_vms(request, body, rule_id=None):
     state = request.app.state
     for vmid in body.vmids:
         _protectable(request, vmid)
+    # negative のルールはノードより多い VM を分けられず、PVE で無効になる。ノード数が分かるため、所有権の確認のあとで見る
+    if body.affinity == "negative" and len(body.vmids) > len(state.settings.vm_nodes):
+        raise ApiError(400, "too_many_vms")
     try:
         for vmid in body.vmids:
             await _verify_identity(state, actor.user.tenant_id, vmid)
@@ -494,6 +552,8 @@ async def _check_rule_vms(request, body, rule_id=None):
         current = state.db.rule_of_vm(vmid)
         if current and current["id"] != rule_id:
             raise ApiError(409, "already_in_rule")
+    if await _in_other_rule(state, actor.user.tenant_id, body.vmids, rule_id):
+        raise ApiError(409, "already_in_rule")
 
 
 def _rule_auditor(request, actor, action, target):
@@ -539,7 +599,11 @@ async def create_rule(body: RuleRequest, request: Request):
 
 def _own_rule_or_404(request, rule_id):
     actor = request.state.actor
-    if request.app.state.db.rule(actor.user.tenant_id, rule_id) is None:
+    state = request.app.state
+    if state.db.rule(actor.user.tenant_id, rule_id) is None:
+        _audit_denial(
+            state, actor, "vm.affinity.access", "not_found", target=f"rule:{rule_id}", source_ip=client_ip(request),
+        )
         raise ApiError(404, "not_found")
     return actor
 
@@ -593,14 +657,17 @@ async def forget_vm_rules(state, vmid, tenant, actor_name):
         rule = state.db.rule_of_vm(vmid)
         if rule is None:
             return
+        target = f"rule:{rule['id']}"
         state.db.remove_vm_from_rule(vmid)
         if len(rule["vmids"]) - 1 >= 2:
+            state.db.audit(actor_name, "vm.affinity.update", f"vm_deleted:{vmid}", tenant=tenant, target=target)
             return
         state.db.delete_rule(rule["id"])
         try:
             if state.pve_ha is None:
                 raise PveError("portal-ha トークンがありません")
             await state.pve_ha.delete_rule(rule["id"])
+            state.db.audit(actor_name, "vm.affinity.delete", "ok", tenant=tenant, target=target)
         except PveError:
             logger.warning("無効になったルールを削除できませんでした: %s", rule["id"])
-            state.db.audit(actor_name, "vm.affinity.delete", "failed", tenant=tenant, target=f"rule:{rule['id']}")
+            state.db.audit(actor_name, "vm.affinity.delete", "failed", tenant=tenant, target=target)

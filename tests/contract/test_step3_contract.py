@@ -229,6 +229,12 @@ def test_ha_and_affinity_with_separate_tokens(env, pve_factory, ha_factory):
         run(lambda ha: ha.update_rule(rule_id, "positive", [first, second]), ha_factory)
         assert rule_of()["affinity"] == "positive"
 
+        # purge=0 で HA を無効にしても、VM を含む他のルールは変わらない
+        run(lambda ha: ha.disable_ha(second), ha_factory)
+        assert second not in run(lambda ha: ha.ha_vmids(), ha_factory)
+        assert rule_of()["resources"] == f"vm:{first},vm:{second}"
+        run(lambda ha: ha.enable_ha(second, "stopped"), ha_factory)
+
         # HA 有効な VM の電源操作は、VM 用のトークンのままで動く
         run(lambda pve: pve.power(first, "start"), pve_factory)
         wait_status(pve_factory, first, "running")
