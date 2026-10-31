@@ -1,9 +1,12 @@
 """テスト用の PVE。実際の API と同じ形で、内部情報を含む応答を返す。"""
+import asyncio
 import json
+import struct
 
 import httpx
 
 from vm_portal.config import Settings
+from vm_portal.console import RFB_VERSION, vnc_response
 from vm_portal.matrix import load_matrix
 from vm_portal.pve import PveClient
 
@@ -14,6 +17,51 @@ SECRET_STORAGE = "secret-storage"
 SECRET_UPID = "UPID:secret-node-1:000ABC:00DEF:6A000000:qmstart:9001:svc@pve!portal-vm:"
 TOKEN_SECRET = "00000000-test-secret-0000"
 ORIGIN = "https://portal.example.invalid"
+TICKET = "TICKET12-rest-of-ticket"
+CHALLENGE = bytes(range(16))
+SERVER_DATA = b"SERVER-FRAME"
+
+
+class FakeVncServer:
+    """PVE の vncwebsocket の代わり。実機と同じくセキュリティタイプ 2 だけを受ける。"""
+
+    def __init__(self, ticket, wrong_auth=False):
+        self.ticket = ticket
+        self.wrong_auth = wrong_auth
+        self.state = "version"
+        self.outgoing = None
+        self.received = []
+        self.auth_ok = None
+        self.closed = False
+
+    def _queue(self):
+        if self.outgoing is None:
+            self.outgoing = asyncio.Queue()
+            self.outgoing.put_nowait(RFB_VERSION)
+        return self.outgoing
+
+    async def recv(self):
+        return await self._queue().get()
+
+    async def send(self, data):
+        queue = self._queue()
+        if self.state == "version":
+            self.state = "security"
+            queue.put_nowait(bytes([1, 2]))
+        elif self.state == "security":
+            assert data == b"\x02"
+            self.state = "auth"
+            queue.put_nowait(CHALLENGE)
+        elif self.state == "auth":
+            self.auth_ok = data == vnc_response(self.ticket, CHALLENGE) and not self.wrong_auth
+            self.state = "relay"
+            queue.put_nowait(struct.pack(">I", 0 if self.auth_ok else 1))
+        else:
+            self.received.append(data)
+            queue.put_nowait(SERVER_DATA)
+
+    async def close(self):
+        self.closed = True
 
 
 class FakePve:
@@ -21,6 +69,9 @@ class FakePve:
         self.version = version
         self.calls = []
         self.fail = False
+        self.consoles = []
+        self.console_refused = False
+        self.console_wrong_auth = False
         self.vms = {
             9001: {"name": "tenant-a-vm", "status": "stopped"},
             9002: {"name": "tenant-b-vm", "status": "running"},
@@ -62,16 +113,25 @@ class FakePve:
             return httpx.Response(200, json={"data": SECRET_UPID})
         if parts[:1] == ["nodes"] and parts[-1] == "vncproxy":
             return httpx.Response(200, json={"data": {
-                "ticket": "TICKET12-rest-of-ticket", "port": "5900", "user": "svc@pve",
+                "ticket": TICKET, "port": "5900", "user": "svc@pve",
                 "upid": SECRET_UPID, "cert": "cert",
             }})
         return httpx.Response(404, json={"data": None})
 
     def client(self):
-        return PveClient(
+        client = PveClient(
             "https://pve.example.invalid:8006", "svc@pve!portal-vm", TOKEN_SECRET,
             transport=httpx.MockTransport(self.handle),
         )
+        client._connect_websocket = self._connect_console
+        return client
+
+    async def _connect_console(self, path):
+        if self.console_refused:
+            raise OSError("refused")
+        server = FakeVncServer(TICKET, wrong_auth=self.console_wrong_auth)
+        self.consoles.append((path, server))
+        return server
 
     def power_calls(self):
         return [call for call in self.calls if call[0] == "POST" and "/status/" in call[1]]

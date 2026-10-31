@@ -1,10 +1,13 @@
 """PVE API のクライアント。呼び出す API は権限マトリクスにあるものに限る。"""
 import ssl
+from urllib.parse import urlencode
 
 import httpx
-
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
+MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
 
 
 class PveError(Exception):
@@ -81,3 +84,27 @@ class PveClient:
             raise ValueError(action)
         node = await self._node_of(vmid)
         await self._request("POST", f"/nodes/{node}/qemu/{vmid}/status/{action}")
+
+    async def open_console(self, vmid):
+        """VNC の WebSocket を開き、(チケット, 接続) を返す。チケットは VNC 認証にだけ使う。"""
+        node = await self._node_of(vmid)
+        data = await self._request(
+            "POST", f"/nodes/{node}/qemu/{vmid}/vncproxy", data={"websocket": 1},
+        )
+        query = urlencode({"port": data["port"], "vncticket": data["ticket"]})
+        path = f"/api2/json/nodes/{node}/qemu/{vmid}/vncwebsocket?{query}"
+        try:
+            return data["ticket"], await self._connect_websocket(path)
+        except (OSError, TimeoutError, WebSocketException) as error:
+            raise PveError(f"vncwebsocket: {type(error).__name__}") from error
+
+    async def _connect_websocket(self, path):
+        url = self.base_url.replace("https://", "wss://", 1) + path
+        return await connect(
+            url,
+            ssl=self.ssl_context,
+            subprotocols=["binary"],
+            additional_headers={"Authorization": self._auth},
+            max_size=MAX_WEBSOCKET_MESSAGE,
+            open_timeout=15,
+        )
