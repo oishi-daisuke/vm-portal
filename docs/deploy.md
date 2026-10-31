@@ -67,6 +67,21 @@ pveum role modify VmPortal --privs 上の出力
 
 モードを下げると、ポータルの動作は次の要求から変わります。PVE トークンに余分な権限が残る場合は CLI が知らせるので、最高モードに合わせて絞ります。
 
+## デスクトップ（モード 0）
+
+Ubuntu Desktop などの VM を PVE に用意し、テナントへ割り当てて、アカウントに紐付けます。VM と利用者は 1 対 1 です。VM がログイン画面やスクリーンロックで止まらないよう、VM 側の設定は管理者が決めます。
+
+```sh
+sudo vm-portal-admin tenant-mode 0 --tenant テナント名
+sudo vm-portal-admin user-add 利用者名 --tenant テナント名 --role desktop-user
+sudo vm-portal-admin vm-assign VMのID --tenant テナント名
+sudo vm-portal-admin desktop-bind 利用者名 VMのID
+```
+
+- 接続できるのは VM の画面（VGA コンソール）です。音声は扱いません。
+- 利用者が OS をシャットダウンしても、次にログインすると起動します。強制停止とリセットの手段はありません。OS が固まったときは管理者が対応します。
+- 紐付けを解除するには `desktop-unbind` を使います。接続中の画面は 5 秒以内に切れます。
+
 ## VM の作成の準備（モード 2 以上）
 
 ```sh

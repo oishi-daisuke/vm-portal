@@ -6,6 +6,7 @@
 #   portal-only   = PVE API を呼ばず、ポータルの DB だけで完結する
 version: 1
 status:
+  step0: approved
   step1: approved
   step2: approved
   step3: proposal
@@ -14,6 +15,8 @@ schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
 
 # ロールは葉（capability）の集合。利用者へはロールを割り当てる。
 roles:
+  desktop-user:
+    capabilities: [desktop.console]
   step1-operator:
     capabilities: [vm.list, vm.status, vm.power, vm.console]
   step2-creator:
@@ -40,6 +43,7 @@ pve_tokens:
     privsep: true
     acl_path: /
     privileges_by_step:
+      0: [VM.Audit, VM.Console, VM.PowerMgmt]
       1: [VM.Audit, VM.Console, VM.PowerMgmt]
       2:
         - VM.Allocate
@@ -82,6 +86,24 @@ portal_internal:
     note: ポータルが始めた作成と削除のタスクの結果を読む。自分のタスクは追加の権限なしで読める（PVE 9.2.25 で確認）。UPID は利用者へ返さない。
 
 capabilities:
+  desktop.console:
+    step: 0
+    requirements: [REQ-011, REQ-012, REQ-013, REQ-014]
+    token: portal-vm
+    api:
+      - {method: GET, path: "/cluster/resources", params: {type: vm}}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/config"}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/status/current"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/status/start"}
+      - {method: POST, path: "/nodes/{node}/qemu/{vmid}/vncproxy", params: {websocket: 1}}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/vncwebsocket"}
+    pve_privileges: [VM.Audit, VM.Console, VM.PowerMgmt]
+    evidence: contract-test
+    user_input: []
+    expose: [ポータルの WebSocket, 起動中であること]
+    hide: [vmid, name, status, uptime, node, vncticket, port]
+    note: 利用者は VM を指定できない。ログイン中のアカウントに紐付いた VM だけに接続し、停止中ならポータルが起動する。電源の停止、再起動、リセットの経路はない。
+
   vm.list:
     step: 1
     requirements: [REQ-101, REQ-104]

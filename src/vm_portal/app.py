@@ -46,6 +46,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_BODY_BYTES = 16 * 1024
 ABSENT_CHECKS = 3
+DESKTOP_START_SECONDS = 60
 
 
 class ApiError(HTTPException):
@@ -218,10 +219,15 @@ def me(request: Request):
     return body
 
 
+def _visible(row, actor):
+    """他の利用者に紐付いたデスクトップ VM は、同じテナントでも存在しないものとして扱う。"""
+    return row is not None and row["desktop_user_id"] in (None, actor.user.id)
+
+
 def _own_vm_or_404(request, vmid):
     """他テナントの VM と存在しない VM を区別させない。PVE へ問い合わせる前に確認する。"""
     actor = request.state.actor
-    if request.app.state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is None:
+    if not _visible(request.app.state.db.owned_vm(actor.user.tenant_id, vmid), actor):
         request.app.state.db.audit(
             actor.user.username, "vm.access", "not_found", tenant=actor.user.tenant,
             target=f"vm:{vmid}", source_ip=client_ip(request),
@@ -245,7 +251,9 @@ async def _verify_identity(state, tenant_id, vmid):
 async def list_vms(request: Request):
     actor = request.state.actor
     state = request.app.state
-    owned = state.db.owned_vms(actor.user.tenant_id)
+    owned = {
+        vmid: row for vmid, row in state.db.owned_vms(actor.user.tenant_id).items() if _visible(row, actor)
+    }
     result = [
         {"vmid": vmid, "name": row["name"], "status": row["state"]}
         for vmid, row in owned.items() if row["state"] != READY
@@ -542,11 +550,63 @@ async def vm_console(vmid: VmId, request: Request):
 
 
 def _console_allowed(state, actor, vmid):
-    return (
-        actor is not None
-        and "vm.console" in actor.capabilities
-        and state.db.owned_vm_uuid(actor.user.tenant_id, vmid) is not None
-    )
+    if actor is None:
+        return False
+    row = state.db.owned_vm(actor.user.tenant_id, vmid)
+    if not _visible(row, actor):
+        return False
+    if "desktop.console" in actor.capabilities and row["desktop_user_id"] == actor.user.id:
+        return True
+    return "vm.console" in actor.capabilities
+
+
+@routes.secured("POST", "/api/desktop/console", "desktop.console", status_code=201)
+async def desktop_console(request: Request, response: Response):
+    """アカウントに紐付いた VM へ接続する。利用者は VM を指定できない。"""
+    actor = request.state.actor
+    state = request.app.state
+    vmid = state.db.desktop_vmid(actor.user.id)
+
+    def audit(action, result):
+        state.db.audit(
+            actor.user.username, action, result, tenant=actor.user.tenant,
+            target=f"vm:{vmid}" if vmid else None, source_ip=client_ip(request),
+        )
+
+    if vmid is None:
+        audit("desktop.console", "not_found")
+        raise ApiError(404, "not_found")
+    try:
+        await _verify_identity(state, actor.user.tenant_id, vmid)
+        status = await state.pve.vm_status(vmid)
+        if status.get("status") != "running":
+            await _start_desktop(state, vmid, status.get("status"), audit)
+            response.status_code = 202
+            return {"state": "starting"}
+    except VmNotFound:
+        audit("desktop.console", "not_found")
+        raise ApiError(404, "not_found") from None
+    token = state.console_grants.issue(actor.session_hash, vmid)
+    if token is None:
+        raise ApiError(429, "too_many_requests")
+    audit("desktop.console.grant", "ok")
+    return {"path": f"{CONSOLE_PATH}{token}"}
+
+
+async def _start_desktop(state, vmid, status, audit):
+    # 起動を待つ間は利用者の画面が再試行するため、同じ VM へ重ねて依頼しない
+    now = time.time()
+    if status != "stopped" or now - state.desktop_starts.get(vmid, 0) < DESKTOP_START_SECONDS:
+        return
+    audit("desktop.start", "requested")
+    state.desktop_starts[vmid] = now
+    try:
+        await state.pve.power(vmid, "start")
+    except PveError:
+        state.desktop_starts.pop(vmid, None)
+        audit("desktop.start", "failed")
+        raise
+    audit("desktop.start", "accepted")
 
 
 async def _serve_console(websocket):
@@ -728,6 +788,7 @@ def create_app(settings=None, pve=None, db=None):
     app.state.console_grants = ConsoleGrants(settings.console_token_seconds)
     app.state.console_connections = {}
     app.state.background_tasks = set()
+    app.state.desktop_starts = {}
     app.state.action_limiter = auth.ActionLimiter()
     app.state.login_guard = auth.LoginGuard()
     app.state.password_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="password")

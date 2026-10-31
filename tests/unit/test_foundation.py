@@ -40,7 +40,9 @@ def test_repository_matrix_enables_approved_steps_only():
     assert matrix.capabilities_for(["step3-manager"], 1) == step1
     # ステップ3は未承認のため、モード 3 でも有効にならない
     assert matrix.capabilities_for(["step3-manager"], 3) == step1 | step2
-    assert matrix.approved_steps == {1, 2}
+    assert matrix.approved_steps == {0, 1, 2}
+    assert matrix.capabilities_for(["desktop-user"], 0) == {"desktop.console"}
+    assert matrix.capabilities_for(["step3-manager"], 0) == frozenset()
 
 
 def test_token_privileges_are_cumulative():
@@ -282,7 +284,7 @@ def test_admin_cli_refuses_mode_without_token_privileges(db):
     assert mode_of(db, "tenant-a") == 1
 
 
-@pytest.mark.parametrize("mode", [0, 3, 4])
+@pytest.mark.parametrize("mode", [-1, 3, 4])
 def test_admin_cli_refuses_unapproved_mode(db, mode):
     with pytest.raises(SystemExit):
         admin.run(["tenant-mode", str(mode), "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess())
@@ -334,6 +336,66 @@ def test_admin_cli_warns_about_excess_privileges_after_lowering(db, capsys):
 def test_token_privileges_command_prints_mode_privileges(db, capsys):
     admin.run(["token-privileges", "1"], db, load_matrix(MATRIX), FakeAccess())
     assert capsys.readouterr().out.strip() == "VM.Audit,VM.Console,VM.PowerMgmt"
+
+
+# デスクトップ
+def test_admin_cli_binds_desktop(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    admin.run(["desktop-bind", "alice", "9001"], db, matrix, pve)
+    assert db.desktop_vmid(db.user_by_name("alice").id) == 9001
+    entry = db.audit_entries()[-1]
+    assert (entry["action"], entry["target"], entry["result"]) == ("desktop-bind", "vm:9001", "user=alice")
+    # 紐付けが残る VM の割り当ては解除できない
+    with pytest.raises(SystemExit):
+        admin.run(["vm-unassign", "9001"], db, matrix, pve)
+    admin.run(["desktop-unbind", "alice"], db, matrix, pve)
+    assert db.desktop_vmid(db.user_by_name("alice").id) is None
+    admin.run(["vm-unassign", "9001"], db, matrix, pve)
+
+
+def test_deleting_user_frees_desktop(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    admin.run(["desktop-bind", "alice", "9001"], db, matrix, pve)
+    admin.run(["user-delete", "alice"], db, matrix, pve)
+    admin.run(["desktop-bind", "norole", "9001"], db, matrix, pve)
+    assert db.desktop_vmid(db.user_by_name("norole").id) == 9001
+
+
+@pytest.mark.parametrize("command", [
+    ["desktop-bind", "alice", "9002"],  # 他のテナントの VM
+    ["desktop-bind", "alice", "9999"],  # 登録のない VM
+    ["desktop-bind", "nobody", "9001"],
+    ["desktop-unbind", "alice"],  # 紐付けがない
+    ["desktop-unbind", "nobody"],
+])
+def test_admin_cli_rejects_invalid_desktop_commands(db, command):
+    with pytest.raises(SystemExit):
+        admin.run(command, db, load_matrix(MATRIX), FakeAccess())
+
+
+def test_desktop_binding_is_one_to_one(db):
+    matrix = load_matrix(MATRIX)
+    pve = FakeAccess()
+    admin.run(["desktop-bind", "alice", "9001"], db, matrix, pve)
+    with pytest.raises(SystemExit):  # 同じ VM を別の利用者へ
+        admin.run(["desktop-bind", "carol", "9001"], db, matrix, pve)
+    with pytest.raises(SystemExit):  # 同じ利用者に別の VM を
+        admin.run(["desktop-bind", "alice", "9003"], db, matrix, pve)
+
+
+def test_created_vm_cannot_be_bound(db):
+    db.set_tenant_range("tenant-a", 9010, 9019)
+    db.set_tenant_quota("tenant-a", 9, 100, 100)
+    db.reserve_vm(db.tenant_id("tenant-a"), 9010, "vm", "node", 1, 1)
+    with pytest.raises(SystemExit):
+        admin.run(["desktop-bind", "alice", "9010"], db, load_matrix(MATRIX), FakeAccess())
+
+
+def test_mode_0_is_selectable_without_pve(db):
+    admin.run(["tenant-mode", "0", "--tenant", "tenant-a"], db, load_matrix(MATRIX), FakeAccess(unreachable=True))
+    assert mode_of(db, "tenant-a") == 0
 
 
 # VM の作成の準備

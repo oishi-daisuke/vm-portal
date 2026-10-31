@@ -11,7 +11,9 @@ from check_dependencies import license_ok, normalize, parse_list
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 STATIC = "src/vm_portal/static"
 # 同梱の記録がなくてもよい、このプロジェクト自身のファイル
-OWN_STATIC_FILES = {"app.js", "console.html", "console.js", "index.html", "style.css"}
+OWN_STATIC_FILES = {
+    "app.js", "console.html", "console.js", "desktop.html", "desktop.js", "index.html", "style.css",
+}
 
 
 def tree_hash(path):

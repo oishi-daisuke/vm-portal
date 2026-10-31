@@ -9,7 +9,7 @@ import sys
 
 from . import auth
 from .config import REPO_ROOT, Settings
-from .db import Database
+from .db import ASSIGNED, Database
 from .matrix import load_matrix
 from .pve import PveClient, PveError, VmNotFound, vm_disk_gb, vm_identity, vm_memory_mb
 
@@ -69,6 +69,10 @@ def _parser():
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
     commands.add_parser("vm-unassign").add_argument("vmid", type=int)
+    desktop = commands.add_parser("desktop-bind")
+    desktop.add_argument("username")
+    desktop.add_argument("vmid", type=int)
+    commands.add_parser("desktop-unbind").add_argument("username")
     iso = commands.add_parser("iso-add")
     iso.add_argument("iso_id")
     iso.add_argument("--name", required=True)
@@ -220,6 +224,20 @@ def _apply(args, db, matrix, pve):
         case "vm-unassign":
             _require_change(db.unassign_vm(args.vmid), args.vmid)
             return f"vm:{args.vmid}", None, "ok"
+        case "desktop-bind":
+            user = db.user_by_name(args.username)
+            _require_change(user, args.username)
+            row = db.owned_vm(user.tenant_id, args.vmid)
+            # 管理者が用意して割り当てた VM だけを紐付ける。利用者が削除できる VM は対象にしない
+            if row is None or row["origin"] != ASSIGNED:
+                raise SystemExit(f"利用者のテナントに割り当てた VM ではありません: {args.vmid}")
+            db.bind_desktop(user.id, args.vmid)
+            return f"vm:{args.vmid}", user.tenant, f"user={args.username}"
+        case "desktop-unbind":
+            user = db.user_by_name(args.username)
+            _require_change(user, args.username)
+            _require_change(db.unbind_desktop(user.id), args.username)
+            return args.username, user.tenant, "ok"
         case "iso-add":
             if not ISO_VOLID.fullmatch(args.volid) or not CATALOG_ID.fullmatch(args.iso_id):
                 raise SystemExit("ISO の ID か volid の形式が正しくありません")
