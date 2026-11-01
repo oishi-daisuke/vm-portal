@@ -4,7 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-value() { grep -m1 "^$1=" .env | cut -d= -f2- | tr -d '\r'; }
+# 検証環境と別の配備先には、リポジトリの外の設定ファイルを PORTAL_DEPLOY_ENV で指定する
+ENV_FILE=${PORTAL_DEPLOY_ENV:-.env}
+value() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d '\r'; }
 
 if [ -n "$(git status --porcelain)" ]; then
   echo "コミットしていない変更があります" >&2
@@ -16,7 +18,8 @@ KEY=${KEY/#\~/$HOME}
 PVE=$(value PVE_SSH_TARGET)
 TARGET=$(value PORTAL_SSH_TARGET)
 HOST=${TARGET#*@}
-ORIGIN="https://$HOST:8443"
+ORIGIN=$(value PORTAL_ORIGIN || true)
+ORIGIN=${ORIGIN:-https://$HOST:8443}
 REVISION=$(git rev-parse --short HEAD)
 SSH=(ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 
@@ -51,6 +54,8 @@ REMOTE
   echo "PVE_HA_TOKEN_ID=$(value PVE_HA_TOKEN_ID)"
   echo "PVE_HA_TOKEN_SECRET=$(value PVE_HA_TOKEN_SECRET)"
   echo "PORTAL_ORIGIN=$ORIGIN"
+  # portal.env は vm-portal-admin がシェルで読むので、空白を残さない
+  echo "PORTAL_TRUSTED_PROXIES=$(value PORTAL_TRUSTED_PROXIES | tr -d '[:space:]')"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
   echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"

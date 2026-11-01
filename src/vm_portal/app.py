@@ -1,6 +1,7 @@
 """HTTP API。経路は secured() でのみ登録し、既定で拒否する。"""
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import sqlite3
 import time
@@ -108,8 +109,15 @@ class Actor:
     session_hash: str
 
 
-def client_ip(request):
-    return request.client.host if request.client else None
+def client_ip(connection):
+    """接続元の IP アドレスを返す。転送ヘッダーの値は検証し、形式の違う値で監査ログやログインの制限を崩させない。"""
+    try:
+        address = ipaddress.ip_address(connection.client.host if connection.client else None)
+    except ValueError:
+        return None
+    if getattr(address, "scope_id", None):
+        return None
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def session_actor(state, cookies):
@@ -189,8 +197,9 @@ def _login_response(state, user):
 async def login(body: LoginRequest, request: Request):
     state = request.app.state
     ip = client_ip(request)
+    source = auth.login_source(ip)
     guard = state.login_guard
-    verdict = guard.admit(body.username, ip)
+    verdict = guard.admit(body.username, source)
     if verdict == auth.LIMITED:
         raise ApiError(429, "too_many_requests")
     valid = False
@@ -206,7 +215,7 @@ async def login(body: LoginRequest, request: Request):
         if verdict == auth.ADMIT:
             guard.finished()
     if user is not None and valid and user.enabled:
-        guard.succeeded(body.username, ip)
+        guard.succeeded(body.username, source)
         state.db.audit(user.username, "login", "ok", tenant=user.tenant, source_ip=ip)
         # 同じブラウザの古いセッションは引き継がない
         if old_token := request.cookies.get(COOKIE):
@@ -698,7 +707,7 @@ async def _serve_console(websocket):
     path = websocket.url.path
     grant = state.console_grants.redeem(path.removeprefix(CONSOLE_PATH)) if path.startswith(CONSOLE_PATH) else None
     actor = session_actor(state, websocket.cookies)
-    ip = websocket.client.host if websocket.client else None
+    ip = client_ip(websocket)
     if actor is None:
         # 匿名の接続で監査ログを増やされないよう、記録せずに拒否する
         await websocket.close(code=1008)

@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import threading
 import time
@@ -56,11 +57,19 @@ LOCKED = "locked"
 LIMITED = "limited"
 
 
+def login_source(ip):
+    """ログインの制限の単位を返す。IPv6 は 1 回線に /64 が割り当てられ、その中でアドレスを自由に変えられる。"""
+    if ip is None or ipaddress.ip_address(ip).version == 4:
+        return ip
+    return str(ipaddress.ip_network((ip, 64), strict=False))
+
+
 class LoginGuard:
     """ログイン試行の制限。イベントループの中で確認と記録を一度に行うため、同時の試行でも超過しない。
 
     ロックは送信元と利用者名の組に対して行う。第三者は別の送信元の利用者をロックできず、
     分散した推測は送信元ごとの制限と監査ログで抑える。存在しない利用者名も同じように扱う。
+    プロキシの配下では PORTAL_TRUSTED_PROXIES の設定が前提になる。設定がないと、全員が同じ送信元になる。
     """
 
     def __init__(self):

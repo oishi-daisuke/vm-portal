@@ -6,9 +6,18 @@ import uvicorn
 from .app import create_app
 
 
+def proxy_options(settings):
+    """転送ヘッダーを信頼する範囲。uvicorn は指定がないと環境変数かループバックを信頼するので、必ず渡す。"""
+    return {
+        "proxy_headers": bool(settings.trusted_proxies),
+        "forwarded_allow_ips": list(settings.trusted_proxies),
+    }
+
+
 def main():
+    app = create_app()
     uvicorn.run(
-        create_app(),
+        app,
         host=os.environ.get("PORTAL_HOST", "0.0.0.0"),
         # deploy/vm-portal.nft の接続数の制限と同じポートに固定する
         port=8443,
@@ -18,6 +27,7 @@ def main():
         server_header=False,
         # INFO ではコンソールのトークンを含むパスが記録される
         log_level="warning",
+        **proxy_options(app.state.settings),
     )
 
 

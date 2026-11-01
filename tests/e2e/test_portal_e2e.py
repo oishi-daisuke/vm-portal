@@ -55,7 +55,7 @@ def test_full_flow_without_leaks(page, origin, tenants, internal_words):
 
     def watch(target):
         target.on("response", on_response)
-        target.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+        target.on("console", lambda m: errors.append(f"{m.text} {m.location.get('url')}") if m.type == "error" else None)
         target.on("pageerror", lambda e: errors.append(str(e)))
         target.on("websocket", lambda ws: (
             frames.append(ws.url),
@@ -111,7 +111,8 @@ def test_full_flow_without_leaks(page, origin, tenants, internal_words):
         for text in texts:
             assert word not in text, word
     # ログイン前の /api/me の 401 だけは、ブラウザが記録する想定内のエラー
-    unexpected = [error for error in errors if "status of 401" not in error]
+    # favicon はブラウザが自動で要求する
+    unexpected = [error for error in errors if "status of 401" not in error and "/favicon.ico" not in error]
     assert unexpected == [], unexpected
 
     # ログアウトすると一覧へ戻れない
