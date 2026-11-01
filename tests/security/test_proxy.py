@@ -106,6 +106,18 @@ def test_port_in_forwarded_value_is_dropped(connect, db):
     assert last_source(db) == CLIENT
 
 
+def test_ipv4_mapped_address_is_recorded_as_ipv4(connect, db):
+    login(connect(), f"::ffff:{CLIENT}")
+    assert last_source(db) == CLIENT
+
+
+def test_ipv4_mapped_spelling_shares_rate_limit(connect):
+    client = connect()
+    for i in range(auth.ATTEMPTS_PER_IP):
+        assert login(client, CLIENT, username=f"user-{i}").status_code == 401
+    assert login(client, f"::ffff:{CLIENT}", username="next").status_code == 429
+
+
 # ログインの制限
 def test_lock_is_per_client_behind_the_proxy(connect):
     client = connect()
@@ -121,6 +133,24 @@ def test_rate_limit_is_per_client_behind_the_proxy(connect):
         assert login(client, CLIENT, username=f"user-{i}").status_code == 401
     assert login(client, CLIENT, username="next").status_code == 429
     assert login(client, OTHER_CLIENT, username="next").status_code == 401
+
+
+def test_ipv6_rotation_within_64_shares_rate_limit(connect):
+    client = connect()
+    for i in range(1, auth.ATTEMPTS_PER_IP + 1):
+        assert login(client, f"2001:db8:0:1::{i:x}", username=f"user-{i}").status_code == 401
+    assert login(client, "2001:db8:0:1::ffff", username="next").status_code == 429
+    assert login(client, "2001:db8:0:2::1", username="next").status_code == 401
+
+
+def test_ipv6_rotation_within_64_shares_lock(connect, db):
+    client = connect()
+    for i in range(1, auth.MAX_FAILED_LOGINS + 1):
+        assert login(client, f"2001:db8:0:1::{i:x}").status_code == 401
+    assert login(client, "2001:db8:0:1::ffff", password=PASSWORD).status_code == 401
+    assert login(client, "2001:db8:0:2::1", password=PASSWORD).status_code == 200
+    # 監査ログには /64 ではなくアドレスを残す
+    assert last_source(db) == "2001:db8:0:2::1"
 
 
 def test_untrusted_peer_cannot_escape_rate_limit_with_header(connect):

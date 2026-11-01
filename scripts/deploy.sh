@@ -54,7 +54,8 @@ REMOTE
   echo "PVE_HA_TOKEN_ID=$(value PVE_HA_TOKEN_ID)"
   echo "PVE_HA_TOKEN_SECRET=$(value PVE_HA_TOKEN_SECRET)"
   echo "PORTAL_ORIGIN=$ORIGIN"
-  echo "PORTAL_TRUSTED_PROXIES=$(value PORTAL_TRUSTED_PROXIES)"
+  # portal.env は vm-portal-admin がシェルで読むので、空白を残さない
+  echo "PORTAL_TRUSTED_PROXIES=$(value PORTAL_TRUSTED_PROXIES | tr -d '[:space:]')"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
   echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"

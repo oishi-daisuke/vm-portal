@@ -144,8 +144,9 @@ PORTAL_DEPLOY_ENV=設定ファイルのパス bash scripts/deploy.sh
 ```
 
 - `PORTAL_ORIGIN` はブラウザのアドレス欄と同じ値にします。違うとログインが 403 になります。省略すると `https://<IP アドレス>:8443` です。
-- `PORTAL_TRUSTED_PROXIES` は、ポータルへ接続してくるプロキシの範囲だけにします。全体を含む範囲（`0.0.0.0/0`、`::/0`）は起動時に拒否します。
+- `PORTAL_TRUSTED_PROXIES` は、ポータルへ接続してくるプロキシの範囲だけにします。範囲の中の相手は接続元を偽れます。IPv4 で /16、IPv6 で /48 より広い範囲と、空白を含む値は、起動時に拒否します。
 - `PORTAL_TRUSTED_PROXIES` を設定すると、範囲の外から 8443 番への接続を落とします。ポータルの VM の中からの接続と SSH は影響を受けません。
+- ポータルは IPv4 だけで待ち受けます。プロキシからは IPv4 で接続します。利用者とプロキシの間は IPv6 でもかまいません。IPv6 の利用者は /64 を 1 つの送信元として制限します。
 - 設定を変えるときは、デプロイし直すか、`/etc/vm-portal/portal.env` を変えてサービスを再起動します。規則も同時に変わります。
 - **設定を忘れると、全員がプロキシの IP アドレスになります。** 1 人の 5 回の失敗で、同じ利用者名がプロキシ全体からロックされます。ログインの失敗が全体で 1 分に 30 回を超えると、全員が 429 になります。
 
@@ -169,6 +170,8 @@ server {
     # listen、server_name、証明書の設定は環境に合わせる
     location / {
         proxy_pass https://ポータルの IP アドレス:8443;
+        proxy_ssl_verify on;
+        proxy_ssl_trusted_certificate ポータルの tls.crt のパス;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Upgrade $http_upgrade;
@@ -182,7 +185,9 @@ server {
 
 プロキシが複数段のときは `$proxy_add_x_forwarded_for` を使い、すべての段の範囲を `PORTAL_TRUSTED_PROXIES` に入れます。
 
-ポータルの証明書は自己署名です。プロキシで検証する場合は、VM の `/etc/vm-portal/tls.crt` をプロキシへ渡します。証明書のサブジェクト代替名は、`PORTAL_SSH_TARGET` の IP アドレスです。
+ポータルの証明書は自己署名で、サブジェクト代替名は `PORTAL_SSH_TARGET` の IP アドレスです。nginx は `proxy_ssl_verify` がなければ証明書を検証しないので、VM の `/etc/vm-portal/tls.crt` をプロキシへ渡して検証します。検証しないと、プロキシとポータルの間でパスワードとセッションを盗聴、改ざんされるおそれがあります。
+
+コンソールの URL（`/ws/console/`）にはトークンが含まれ、プロキシのアクセスログに残ります。トークンは 1 回限りで、30 秒で失効し、発行したセッションでしか使えません。
 
 ### 切り替えの後の確認
 

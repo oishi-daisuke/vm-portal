@@ -1,11 +1,14 @@
 """環境変数から設定を読む。"""
 import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+MIN_PROXY_PREFIX = {4: 16, 6: 48}
+IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 
 
 class ConfigError(Exception):
@@ -19,12 +22,27 @@ def _required(env, name):
     return value
 
 
+def _origin_host(host):
+    if ":" in host:
+        return f"[{ipaddress.IPv6Address(host).compressed}]"
+    if not re.fullmatch(r"[a-z0-9._-]+", host):
+        raise ValueError(host)
+    return host
+
+
 def _origin(value):
-    parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.hostname or parts.username or parts.path not in ("", "/"):
-        raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください")
-    # ブラウザが送る Origin と同じ形にする。違うと変更操作がすべて 403 になる
-    return f"{parts.scheme}://{parts.netloc.lower().removesuffix(':443')}"
+    """ブラウザが送る Origin と同じ形にする。違うと変更操作がすべて 403 になる。値は CSP にも出力する。"""
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme != "https" or "@" in parts.netloc or "%" in parts.netloc
+            or parts.path not in ("", "/") or parts.query or parts.fragment
+        ):
+            raise ValueError(value)
+        host, port = _origin_host(parts.hostname or ""), parts.port
+    except ValueError:
+        raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください") from None
+    return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
 
 def _https_url(value):
@@ -33,18 +51,33 @@ def _https_url(value):
     return value.rstrip("/")
 
 
+def _trusted_network(item):
+    # % のスコープ ID と空白は、nftables の入力とシェルで読む portal.env に入れない
+    if "%" in item or re.search(r"\s", item):
+        raise ValueError(item)
+    network = ipaddress.ip_network(item)
+    if network.prefixlen < MIN_PROXY_PREFIX[network.version]:
+        raise ValueError(item)
+    if network.version == 6 and network.subnet_of(IPV4_MAPPED):
+        raise ValueError(item)
+    return network
+
+
 def parse_trusted_proxies(value):
-    """転送ヘッダーを信頼する範囲を読む。全体を信頼すると、誰でも接続元を偽れる。"""
-    networks = []
-    for item in filter(None, (part.strip() for part in value.split(","))):
-        try:
-            network = ipaddress.ip_network(item)
-        except ValueError:
-            raise ConfigError("PORTAL_TRUSTED_PROXIES は IP アドレスか CIDR をカンマで区切って指定してください") from None
-        if network.prefixlen == 0:
-            raise ConfigError("PORTAL_TRUSTED_PROXIES にすべてのアドレスを含む範囲は指定できません")
-        networks.append(str(network))
-    return tuple(networks)
+    """転送ヘッダーを信頼する範囲を読む。広く信頼すると、その範囲の誰でも接続元を偽れる。"""
+    try:
+        networks = [_trusted_network(item) for item in value.strip().split(",") if item]
+    except ValueError:
+        raise ConfigError(
+            "PORTAL_TRUSTED_PROXIES は IP アドレスか CIDR を空白なしのカンマで区切ってください。"
+            "範囲は IPv4 で /16、IPv6 で /48 までです"
+        ) from None
+    # 重なる範囲があると nftables が拒否するので、まとめる
+    return tuple(
+        str(network)
+        for version in (4, 6)
+        for network in ipaddress.collapse_addresses(n for n in networks if n.version == version)
+    )
 
 
 @dataclass(frozen=True)

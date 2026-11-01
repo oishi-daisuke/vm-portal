@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import secrets
 import threading
 import time
@@ -54,6 +55,13 @@ MAX_CONCURRENT_LOGINS = 8
 ADMIT = "admit"
 LOCKED = "locked"
 LIMITED = "limited"
+
+
+def login_source(ip):
+    """ログインの制限の単位を返す。IPv6 は 1 回線に /64 が割り当てられ、その中でアドレスを自由に変えられる。"""
+    if ip is None or ipaddress.ip_address(ip).version == 4:
+        return ip
+    return str(ipaddress.ip_network((ip, 64), strict=False))
 
 
 class LoginGuard:

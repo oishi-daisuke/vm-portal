@@ -115,7 +115,9 @@ def client_ip(connection):
         address = ipaddress.ip_address(connection.client.host if connection.client else None)
     except ValueError:
         return None
-    return None if getattr(address, "scope_id", None) else str(address)
+    if getattr(address, "scope_id", None):
+        return None
+    return str(getattr(address, "ipv4_mapped", None) or address)
 
 
 def session_actor(state, cookies):
@@ -195,8 +197,9 @@ def _login_response(state, user):
 async def login(body: LoginRequest, request: Request):
     state = request.app.state
     ip = client_ip(request)
+    source = auth.login_source(ip)
     guard = state.login_guard
-    verdict = guard.admit(body.username, ip)
+    verdict = guard.admit(body.username, source)
     if verdict == auth.LIMITED:
         raise ApiError(429, "too_many_requests")
     valid = False
@@ -212,7 +215,7 @@ async def login(body: LoginRequest, request: Request):
         if verdict == auth.ADMIT:
             guard.finished()
     if user is not None and valid and user.enabled:
-        guard.succeeded(body.username, ip)
+        guard.succeeded(body.username, source)
         state.db.audit(user.username, "login", "ok", tenant=user.tenant, source_ip=ip)
         # 同じブラウザの古いセッションは引き継がない
         if old_token := request.cookies.get(COOKIE):
