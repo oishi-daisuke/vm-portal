@@ -389,6 +389,12 @@ class Database:
         rows = self._execute(f"{OWNERSHIP_SELECT} WHERE o.tenant_id = ?", (tenant_id,))
         return {row["vmid"]: dict(row) for row in rows}
 
+    def ready_vmids(self, tenant_id=None):
+        """PVE にあるはずの VM の ID を返す。作成の途中の VM は除く。tenant_id がなければ全テナントを返す。"""
+        where, params = ("", ()) if tenant_id is None else (" AND tenant_id = ?", (tenant_id,))
+        rows = self._execute(f"SELECT vmid FROM vm_ownership WHERE state = ?{where} ORDER BY vmid", (READY, *params))
+        return [row["vmid"] for row in rows]
+
     def owned_vm(self, tenant_id, vmid):
         """テナントが所有する VM の行を返す。所有していなければ None を返す。"""
         rows = self._execute(f"{OWNERSHIP_SELECT} WHERE o.tenant_id = ? AND o.vmid = ?", (tenant_id, vmid))

@@ -7,6 +7,8 @@ import yaml
 APPROVED = "approved"
 TOKEN = "portal-vm"
 HA_TOKEN = "portal-ha"
+# モード 2 以上は VM の作成に / の権限が必要になる
+VM_ACL_HIGHEST_MODE = 1
 
 
 class MatrixError(Exception):
@@ -21,6 +23,8 @@ class Matrix:
     approved_steps: frozenset[int]
     token_privileges: dict[int, frozenset[str]]
     ha_token_privileges: dict[int, frozenset[str]]
+    # マトリクスに書かれていなければ、VM ごとの ACL を認めない
+    vm_acl_max_mode: int = -1
 
     def capabilities_for(self, roles, mode):
         """ロールが持つ capability のうち、モード以下のステップのものを返す。"""
@@ -52,6 +56,14 @@ def _cumulative(by_step, mode):
 def _token_privileges(data, token):
     privileges = data.get("pve_tokens", {}).get(token, {}).get("privileges_by_step", {})
     return {int(step): frozenset(values) for step, values in privileges.items()}
+
+
+def _vm_acl_max_mode(data):
+    value = data.get("pve_tokens", {}).get(TOKEN, {}).get("vm_acl_max_mode", -1)
+    # type で比べ、true や "1" を数として受け入れない
+    if type(value) is not int or not -1 <= value <= VM_ACL_HIGHEST_MODE:
+        raise MatrixError(f"vm_acl_max_mode は -1 から {VM_ACL_HIGHEST_MODE} の整数にしてください: {value!r}")
+    return value
 
 
 def _expand(name, roles, seen=()):
@@ -88,4 +100,5 @@ def load_matrix(path):
         approved_steps=approved_steps,
         token_privileges=_token_privileges(data, TOKEN),
         ha_token_privileges=_token_privileges(data, HA_TOKEN),
+        vm_acl_max_mode=_vm_acl_max_mode(data),
     )

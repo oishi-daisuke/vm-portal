@@ -222,8 +222,9 @@ STEP3_PRIVILEGES = load_matrix(MATRIX).privileges_for_mode(3)
 
 
 class FakeAccess:
-    def __init__(self, privileges=STEP3_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False, ha_held=None):
+    def __init__(self, privileges=STEP3_PRIVILEGES, isos=("nfs:iso/debian.iso",), config=None, existing=(), unreachable=False, ha_held=None, vm_held=None):
         self.held = frozenset(privileges)
+        self.vm_held = vm_held or {}
         self.ha_held = {"Sys.Audit": 0, "Sys.Console": 0} if ha_held is None else ha_held
         self.deleted_volumes = []
         self.existing = set(existing)
@@ -240,6 +241,10 @@ class FakeAccess:
         if self.unreachable:
             raise SystemExit("PVE に問い合わせできません")
         return self.held
+
+    def vm_privileges(self, vmid):
+        # 実機と同じく、/ から継承した権限は 1、VM の ACL は 0
+        return {name: 1 for name in self.held} | dict(self.vm_held.get(vmid, {}))
 
     def ha_privileges(self):
         return self.ha_held

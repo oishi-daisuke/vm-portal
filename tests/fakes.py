@@ -116,6 +116,17 @@ class FakePve:
         self.delete_task_fails = False
         self.task_unreachable = False
         self.token_privilege_names = ["VM.Audit", "VM.Console", "VM.PowerMgmt"]
+        # VM ごとの ACL。実機と同じく継承なしの 0 を返す
+        self.vm_privilege_names = {}
+        self.vm_inherited_names = {}
+        # 実機と同じく、ACL のない VM は一覧に出ない。None なら全 VM が見える
+        self.visible_vmids = None
+        self.permissions_error = False
+        self.permissions_body = None
+        self.permissions_raw = None
+        # / の propagate 0 の権限と、VM の NoAccess
+        self.root_uninherited_names = []
+        self.vm_no_access = set()
         self.ha_resources = {}
         # 管理者が作ったルール。利用者に見せない
         self.ha_rules = {
@@ -150,11 +161,14 @@ class FakePve:
                 "node": SECRET_NODE, "pool": SECRET_POOL, "storage": SECRET_STORAGE,
                 "tags": "internal-tag", "cpu": 0.5, "mem": 1024, "uptime": 42, **vm,
             }
-        return (
+        resources = (
             [entry(i, vm) for i, vm in self.vms.items()]
             + [entry(i, vm, kind="lxc") for i, vm in self.containers.items()]
             + [entry(i, vm, template=1) for i, vm in self.templates.items()]
         )
+        if self.visible_vmids is None:
+            return resources
+        return [resource for resource in resources if resource["vmid"] in self.visible_vmids]
 
     def handle(self, request):
         path = request.url.path.removeprefix("/api2/json")
@@ -169,7 +183,23 @@ class FakePve:
         if path == "/cluster/resources":
             return httpx.Response(200, json={"data": self._resources()})
         if path == "/access/permissions":
-            return httpx.Response(200, json={"data": {"/": {name: 1 for name in self.token_privilege_names}}})
+            if self.permissions_error:
+                return httpx.Response(500, json={"errors": "failure"})
+            if self.permissions_body is not None:
+                return httpx.Response(200, json={"data": self.permissions_body})
+            if self.permissions_raw is not None:
+                return httpx.Response(200, json=self.permissions_raw)
+            target = request.url.params.get("path", "/")
+            held = {name: 1 for name in self.token_privilege_names}
+            if target == "/":
+                held |= {name: 0 for name in self.root_uninherited_names}
+            else:
+                vmid = int(target.removeprefix("/vms/"))
+                held |= {name: 0 for name in self.vm_privilege_names.get(vmid, ())}
+                held |= {name: 1 for name in self.vm_inherited_names.get(vmid, ())}
+                if vmid in self.vm_no_access:
+                    held = {}
+            return httpx.Response(200, json={"data": {target: held}})
         parts = path.strip("/").split("/")
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["snapshot"]:
             return self._snapshot(request, int(parts[3]), parts[5:])
