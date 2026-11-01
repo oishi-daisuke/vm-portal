@@ -1,16 +1,24 @@
 """PVE API の接続先を複数にしたときの切り替え。二重の実行と内部情報の漏えいを起こさないことを固定する。"""
 import asyncio
+import dataclasses
 import logging
+import os
+import shutil
+import socket
+import subprocess
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes import ORIGIN, TOKEN_SECRET, FakePve, settings_for
+from vm_portal import admin, protection
+from vm_portal import app as app_module
 from vm_portal import pve as pve_module
 from vm_portal.app import create_app
-from vm_portal.config import ConfigError, Settings, parse_api_urls
-from vm_portal.pve import PveClient, PveError
+from vm_portal.config import REPO_ROOT, ConfigError, Settings, parse_api_urls
+from vm_portal.pve import PveClient, PveError, PveHaClient
 
 FIRST = "https://first.invalid:8006"
 SECOND = "https://second.invalid:8006"
@@ -58,16 +66,16 @@ def test_read_moves_to_next_endpoint_on_transport_failure(failure):
     assert endpoints.hosts() == ["first", "second"]
 
 
-@pytest.mark.parametrize("status", [501, 503, 595, 596])
-def test_read_moves_to_next_endpoint_on_proxy_status(status):
+@pytest.mark.parametrize("status", [401, 501, 503])
+def test_read_moves_to_next_endpoint_on_proxy_or_auth_status(status):
     endpoints = Endpoints(first=status)
     assert run(client_for(endpoints).version()) == "9.2.25"
     assert endpoints.hosts() == ["first", "second"]
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 500])
-def test_read_stays_on_endpoint_when_pve_answered(status):
-    """PVE が答えた拒否は、どのノードでも同じ。トークンを他のノードへ無駄に送らない。"""
+@pytest.mark.parametrize("status", [400, 403, 404, 500, 595, 596])
+def test_read_stays_on_endpoint_when_the_answer_would_be_the_same(status):
+    """PVE の拒否と、VM のノードへ届かないという応答は、どの接続先でも同じ。止まったノードの待ちを重ねない。"""
     endpoints = Endpoints(first=status)
     with pytest.raises(PveError) as error:
         run(client_for(endpoints).version())
@@ -157,7 +165,7 @@ def test_write_moves_only_when_never_delivered(method, failure):
 
 @pytest.mark.parametrize("failure", [
     httpx.ReadTimeout("timeout"), httpx.ReadError("reset"), httpx.RemoteProtocolError("closed"),
-    httpx.WriteError("broken"), httpx.WriteTimeout("timeout"),
+    httpx.WriteError("broken"), httpx.WriteTimeout("timeout"), httpx.PoolTimeout("timeout"),
 ])
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
 def test_write_is_not_resent_when_it_may_have_been_delivered(method, failure):
@@ -168,7 +176,7 @@ def test_write_is_not_resent_when_it_may_have_been_delivered(method, failure):
     assert endpoints.hosts() == ["first"]
 
 
-@pytest.mark.parametrize("status", [401, 403, 500, 501, 503, 595, 596])
+@pytest.mark.parametrize("status", [403, 500, 501, 503, 595, 596])
 @pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
 def test_write_is_not_resent_after_a_response(method, status):
     endpoints = Endpoints(first=status)
@@ -176,6 +184,42 @@ def test_write_is_not_resent_after_a_response(method, status):
         run(client_for(endpoints)._request(method, "/nodes/n/qemu/1/status/start"))
     assert error.value.status == status
     assert endpoints.hosts() == ["first"]
+
+
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_write_moves_past_a_node_that_refused_the_token(method):
+    """認証で断られた依頼は実行されていない。"""
+    endpoints = Endpoints(first=401)
+    run(client_for(endpoints)._request(method, "/nodes/n/qemu/1/status/start"))
+    assert endpoints.hosts() == ["first", "second"]
+
+
+def test_write_stops_at_the_first_endpoint_that_may_have_received_it():
+    """2 番目で結果が分からなくなったら、3 番目へ送らない。"""
+    endpoints = Endpoints(first=httpx.ConnectError("refused"), second=httpx.ReadTimeout("timeout"))
+    with pytest.raises(PveError):
+        run(client_for(endpoints, (FIRST, SECOND, THIRD))._request("POST", "/nodes/n/qemu/1/status/start"))
+    assert endpoints.hosts() == ["first", "second"]
+
+
+def test_redirect_is_not_followed_with_the_token():
+    hosts = []
+
+    def handle(request):
+        hosts.append(request.url.host)
+        return httpx.Response(302, headers={"Location": "https://attacker.invalid:8006/api2/json/version"})
+
+    client = PveClient((FIRST,), "id", "secret", transport=httpx.MockTransport(handle))
+    with pytest.raises(PveError):
+        run(client.version())
+    assert hosts == ["first.invalid"]
+
+
+def test_error_text_does_not_name_the_endpoint():
+    down = httpx.ConnectError("refused")
+    with pytest.raises(PveError) as error:
+        run(client_for(Endpoints(first=down, second=down)).version())
+    assert "invalid" not in str(error.value)
 
 
 def test_power_is_not_repeated_when_the_answer_is_lost():
@@ -193,6 +237,232 @@ def test_power_is_not_repeated_when_the_answer_is_lost():
     with pytest.raises(PveError):
         run(client.power(1, "start"))
     assert calls == [("first", "GET"), ("first", "POST")]
+
+
+def test_late_success_after_two_switches_keeps_the_last_endpoint():
+    release = None
+    down = {"first"}
+
+    async def handle(request):
+        host = request.url.host.split(".")[0]
+        if request.url.path.endswith("/slow"):
+            await release.wait()
+            return httpx.Response(200, json=OK)
+        if host in down:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=OK)
+
+    client = PveClient((FIRST, SECOND, THIRD), "id", "secret", transport=httpx.MockTransport(handle))
+
+    async def scenario():
+        nonlocal release
+        release = asyncio.Event()
+        await client.version()
+        assert client.base_url == SECOND
+        slow = asyncio.create_task(client._request("GET", "/slow"))
+        await asyncio.sleep(0)
+        down.add("second")
+        await client.version()
+        release.set()
+        await slow
+        return client.base_url
+    assert run(scenario()) == THIRD
+
+
+# 実際のソケット。httpx の更新で例外の対応が変わったら、ここで分かる
+async def listener(replies, name, respond):
+    async def serve(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        replies.append(name)
+        if respond:
+            body = b'{"data": null}'
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+            await writer.drain()
+        writer.close()
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+
+def refused_url():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{probe.getsockname()[1]}"
+
+
+def test_real_refused_connection_moves_a_write_to_the_next_endpoint():
+    async def scenario():
+        replies = []
+        server, url = await listener(replies, "good", True)
+        async with server:
+            client = PveClient((refused_url(), url), "id", "secret")
+            await client._request("POST", "/x", data={"a": 1})
+            await client.aclose()
+        return replies
+    assert run(scenario()) == ["good"]
+
+
+def test_real_cut_after_delivery_does_not_resend_the_write():
+    async def scenario():
+        replies = []
+        cut, cut_url = await listener(replies, "cut", False)
+        good, good_url = await listener(replies, "good", True)
+        async with cut, good:
+            client = PveClient((cut_url, good_url), "id", "secret")
+            with pytest.raises(PveError) as error:
+                await client._request("POST", "/x", data={"a": 1})
+            await client.aclose()
+        return replies, error.value
+    replies, error = run(scenario())
+    assert replies == ["cut"]
+    assert not error.definitive
+
+
+# 待ち時間
+def test_connect_wait_is_short_only_when_there_is_somewhere_to_switch():
+    single, several = PveClient((FIRST,), "id", "secret"), PveClient((FIRST, SECOND), "id", "secret")
+    assert single._http.timeout.connect == 15 and single._http.timeout.read == 15
+    assert several._http.timeout.connect == 5 and several._http.timeout.read == 15
+
+
+# 設定からクライアントへの配線
+def test_app_gives_every_endpoint_to_both_clients(tmp_path, db):
+    settings = dataclasses.replace(
+        settings_for(tmp_path), pve_api_urls=(FIRST, SECOND), pve_ca_file="", pve_ha_token_secret="secret",
+    )
+    app = create_app(settings, db=db)
+    assert app.state.pve._urls == (FIRST, SECOND)
+    assert app.state.pve_ha._urls == (FIRST, SECOND)
+
+
+def test_admin_cli_gives_every_endpoint_to_both_clients(tmp_path, monkeypatch):
+    settings = dataclasses.replace(
+        settings_for(tmp_path), pve_api_urls=(FIRST, SECOND), pve_ca_file="", pve_ha_token_secret="secret",
+    )
+    seen = []
+
+    class Recorder:
+        def __init__(self, urls, *_args):
+            seen.append(urls)
+
+        async def token_privileges(self):
+            return frozenset()
+
+        async def privileges(self):
+            return {}
+
+        async def aclose(self):
+            pass
+
+    monkeypatch.setattr(admin.Settings, "from_env", classmethod(lambda _cls: settings))
+    monkeypatch.setattr(admin, "PveClient", Recorder)
+    monkeypatch.setattr(admin, "PveHaClient", Recorder)
+    access = admin.PveAccess()
+    access.privileges()
+    access.ha_privileges()
+    assert seen == [(FIRST, SECOND), (FIRST, SECOND)]
+
+
+# ないと判断して記録を消すときは、全接続先に聞く。孤立したノードは古い内容を返す
+RULE = {"rule": "r1", "type": "resource-affinity"}
+
+
+class RuleRecords:
+    def __init__(self):
+        self.deleted = []
+
+    def rules(self, _tenant_id):
+        return [{"id": "r1"}]
+
+    def delete_rule(self, rule_id):
+        self.deleted.append(rule_id)
+
+
+def forget_rules(behaviors, urls=(FIRST, SECOND)):
+    def handle(request):
+        behavior = behaviors[request.url.host.split(".")[0]]
+        if isinstance(behavior, Exception):
+            raise behavior
+        return httpx.Response(200, json={"data": behavior})
+
+    records = RuleRecords()
+    client = PveHaClient(urls, "id", "secret", transport=httpx.MockTransport(handle))
+    run(protection._forget_stale_rules(SimpleNamespace(pve_ha=client, db=records), 1))
+    return records.deleted
+
+
+def test_rule_missing_only_on_one_endpoint_is_kept():
+    assert forget_rules({"first": [RULE], "second": []}) == []
+    assert forget_rules({"first": [], "second": [RULE]}) == []
+
+
+def test_rule_is_kept_while_an_endpoint_cannot_answer():
+    """切り替え先だけが空を返しても消さない。"""
+    assert forget_rules({"first": httpx.ConnectError("refused"), "second": []}) == []
+
+
+def test_rule_missing_on_every_endpoint_is_forgotten():
+    assert forget_rules({"first": [], "second": []}) == ["r1"]
+    assert forget_rules({"first": []}, urls=(FIRST,)) == ["r1"]
+
+
+class DeleteRecords:
+    def __init__(self):
+        self.released = []
+        self.results = []
+
+    def release(self, vmid, _reservation):
+        self.released.append(vmid)
+        return True
+
+    def cancel_deleting(self, _vmid, _reservation):
+        pass
+
+    def audit(self, _actor, _action, result, **_details):
+        self.results.append(result)
+
+
+def finish_delete(behaviors, monkeypatch):
+    """タスクが分からない削除の確定を、VM の有無だけで進める。"""
+    def handle(request):
+        if request.url.path.endswith("/access/permissions"):
+            return httpx.Response(200, json={"data": {"/vms/7": {"VM.Audit": 0}}})
+        behavior = behaviors[request.url.host.split(".")[0]]
+        if isinstance(behavior, Exception):
+            raise behavior
+        return httpx.Response(200, json={"data": behavior})
+
+    async def no_rules(*_args):
+        pass
+
+    monkeypatch.setattr(protection, "forget_vm_rules", no_rules)
+    records = DeleteRecords()
+    state = SimpleNamespace(
+        pve=PveClient((FIRST, SECOND), "id", "secret", transport=httpx.MockTransport(handle)), db=records,
+        settings=SimpleNamespace(vm_task_seconds=0.1, vm_poll_seconds=0.001),
+    )
+    row = {"vmid": 7, "reservation": "r", "tenant": "t", "task_upid": None, "node": None}
+    run(app_module._finish_delete(state, row, "actor"))
+    return records
+
+
+VM_SEVEN = [{"vmid": 7}]
+
+
+def test_vm_missing_only_on_one_endpoint_is_not_released(monkeypatch):
+    assert finish_delete({"first": VM_SEVEN, "second": []}, monkeypatch).released == []
+    assert finish_delete({"first": [], "second": VM_SEVEN}, monkeypatch).released == []
+
+
+def test_vm_is_not_released_while_an_endpoint_cannot_answer(monkeypatch):
+    records = finish_delete({"first": httpx.ConnectError("refused"), "second": []}, monkeypatch)
+    assert records.released == []
+    assert records.results == ["timeout"]
+
+
+def test_vm_missing_on_every_endpoint_is_released(monkeypatch):
+    records = finish_delete({"first": [], "second": []}, monkeypatch)
+    assert records.released == [7]
+    assert records.results == ["ok"]
 
 
 # コンソール
@@ -276,11 +546,50 @@ def test_startup_stays_quiet_when_all_endpoints_are_usable(tmp_path, db, caplog)
     assert "番目" not in caplog.text
 
 
-def test_startup_does_not_change_the_endpoint_in_use(tmp_path, db):
+def test_endpoint_unverified_at_startup_is_never_used(tmp_path, db):
+    """起動時に確かめられなかったノードへ切り替えると、REQ-006 を確かめずに依頼を送ることになる。"""
+    endpoints = versions(second=httpx.ConnectError("refused"))
+    client = client_with_fake(endpoints)
+    with TestClient(create_app(settings_for(tmp_path), pve=client, db=db), base_url=ORIGIN):
+        pass
+    requested = []
+
+    def handle(request):
+        requested.append(request.url.host)
+        raise httpx.ConnectError("refused")
+
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    with pytest.raises(PveError):
+        run(client._request("POST", "/nodes/n/qemu/1/status/start"))
+    assert requested == ["first.invalid"]
+
+
+def test_first_usable_endpoint_is_used_from_the_start(tmp_path, db):
     client = client_with_fake(versions(first=httpx.ConnectError("refused")))
     with TestClient(create_app(settings_for(tmp_path), pve=client, db=db), base_url=ORIGIN):
         pass
-    assert client.base_url == FIRST
+    assert client.base_url == SECOND
+
+
+def test_ha_client_uses_the_same_verified_endpoints(tmp_path, db):
+    client = client_with_fake(versions(first=httpx.ConnectError("refused")))
+    ha = PveHaClient((FIRST, SECOND), "id", "secret", transport=httpx.MockTransport(FakePve().handle_ha))
+    with TestClient(create_app(settings_for(tmp_path), pve=client, db=db, pve_ha=ha), base_url=ORIGIN):
+        pass
+    assert ha.base_url == SECOND
+
+
+def test_log_position_stays_the_same_after_narrowing(caplog):
+    endpoints = Endpoints(first=OK, second=httpx.ConnectError("refused"))
+    client = client_for(endpoints, (FIRST, SECOND, THIRD))
+    client.keep_endpoints([0, 2])
+
+    async def scenario():
+        endpoints.behaviors = {"first": httpx.ConnectError("refused")}
+        await client.version()
+    with caplog.at_level(logging.WARNING):
+        run(scenario())
+    assert "3 番目" in caplog.text
 
 
 # 切り替えの記録
@@ -345,12 +654,38 @@ def test_duplicates_and_empty_items_are_dropped():
     "https://$(id):8006",
     "https://a;id:8006",
     "https://[fe80::1%25eth0]:8006",
+    "https://a:8006?",
+    "https://a:8006#",
+    "https://a:8006/?",
+    "\x01https://a:8006",
+    "\x1bhttps://a:8006",
+    "HTTPS://a:8006",
+    "https://[v1.x]:8006",
+    "https://[::1]$(id):8006",
+    "https://a:0",
+    "https://-rf:8006",
 ])
 def test_bad_urls_are_refused_without_echoing_the_value(value):
     with pytest.raises(ConfigError) as error:
         parse_api_urls(value)
     if len(value) > len("https://"):  # 案内の文には https:// がある
         assert value not in str(error.value)
+
+
+# deploy.sh は portal.env を書く前に値を確かめる。portal.env はポータルの検証より先にシェルで読まれる
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash がありません")
+@pytest.mark.parametrize("value", [
+    "https://a:8006;echo${IFS}injected", "https://$(id):8006", "https://`id`:8006", "http://a:8006", "",
+])
+def test_deploy_refuses_bad_url_before_touching_anything(tmp_path, value):
+    env_file = tmp_path / "deploy.env"
+    env_file.write_text(f"PVE_API_URL={value}\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", "scripts/deploy.sh"], cwd=REPO_ROOT, capture_output=True, encoding="utf-8", errors="replace",
+        env={**os.environ, "PORTAL_DEPLOY_ENV": env_file.as_posix()},
+    )
+    assert result.returncode == 1
+    assert "PVE_API_URL" in result.stderr
 
 
 def test_settings_read_the_list():

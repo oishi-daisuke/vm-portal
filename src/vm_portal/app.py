@@ -405,8 +405,8 @@ async def _finish_delete(state, row, actor_name):
             else:
                 # VM.Audit がなければ一覧に出ないので、見えないだけの VM を削除済みと誤認する
                 visible = "VM.Audit" in await state.pve.vm_token_privileges(vmid)
-                # 一度の欠落では判断しない
-                absent = absent + 1 if visible and vmid not in await state.pve.all_vmids() else 0
+                # 一度の欠落では判断しない。全接続先に聞けないときは PveError になり、判断を待つ
+                absent = absent + 1 if visible and vmid not in await state.pve.vmids_on_every_endpoint() else 0
                 if absent >= ABSENT_CHECKS:
                     await protection.forget_vm_rules(state, vmid, row["tenant"], actor_name)
                     audit("ok" if state.db.release(vmid, reservation) else "abandoned")
@@ -898,16 +898,21 @@ def _security_headers(response, settings):
     response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
-async def _check_endpoints(client, minimum):
-    """切り替え先も含めて確かめる。止まっているノードがあっても、残りのノードで起動する。"""
+async def _check_endpoints(client, ha_client, minimum):
+    """切り替え先も含めて確かめる。止まっているノードがあっても、残りのノードで起動する。
+    確かめられなかった接続先は、次の起動まで使わない。"""
     versions = await client.endpoint_versions()
-    if not any(versions):
+    usable = [index for index, version in enumerate(versions) if version is not None]
+    if not usable:
         raise PveError("PVE_API_URL のどの接続先も使えません")
     for position, version in enumerate(versions, 1):
         if version is None:
-            logger.warning("PVE_API_URL の %d 番目を使えません。切り替え先になりません", position)
+            logger.warning("PVE_API_URL の %d 番目を使えません。サービスを再起動するまで切り替え先にしません", position)
         elif not supports(version, minimum):
             raise RuntimeError(f"PVE {minimum} 以降が必要です（PVE_API_URL の {position} 番目: {version}）")
+    client.keep_endpoints(usable)
+    if ha_client is not None:
+        ha_client.keep_endpoints(usable)
 
 
 def create_app(settings=None, pve=None, db=None, pve_ha=None):
@@ -924,7 +929,7 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        await _check_endpoints(client, matrix.pve_minimum)
+        await _check_endpoints(client, ha_client, matrix.pve_minimum)
         await _check_token(app.state)
         _resume_unfinished(app.state)
         yield

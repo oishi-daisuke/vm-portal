@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIN_PROXY_PREFIX = {4: 16, 6: 48}
 IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+API_URL = re.compile(r"https://(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?/?")
 
 
 class ConfigError(Exception):
@@ -46,16 +47,15 @@ def _origin(value):
 
 
 def _api_url(value):
-    # 値はトークンの送り先で、シェルで読む portal.env にも入る
+    # 値はトークンの送り先で、シェルで読む portal.env にも入る。文字列全体を許可リストで見る
+    match = API_URL.fullmatch(value)
     try:
-        parts = urlsplit(value)
-        if (
-            parts.scheme != "https" or re.search(r"[\s@%]", value)
-            or parts.path not in ("", "/") or parts.query or parts.fragment
-        ):
+        if not match:
             raise ValueError(value)
-        _origin_host(parts.hostname or "")
-        parts.port  # 範囲の外なら ValueError になる
+        if match["host"].startswith("["):
+            ipaddress.IPv6Address(match["host"][1:-1])
+        if match["port"] and not 0 < int(match["port"]) <= 65535:
+            raise ValueError(value)
     except ValueError:
         raise ConfigError(
             "PVE_API_URL は https://ホスト[:ポート] を空白なしのカンマで区切って指定してください"

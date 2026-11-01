@@ -62,11 +62,10 @@ def node_urls(env):
 
 @pytest.fixture
 def running_vm(client_for, test_vm):
-    """テスト用の VM を起動しておく。"""
+    """テスト用の VM を起動しておく。他のテストも起動中の VM を前提にするので、止めずに終える。"""
     run(client_for(), lambda pve: pve.power(test_vm, "start"))
     assert reaches_status(client_for, test_vm, "running")
-    yield test_vm
-    stop_vm(client_for, test_vm)
+    return test_vm
 
 
 def test_every_node_serves_the_token_with_the_cluster_ca(client_for, node_urls, test_vm):
@@ -101,7 +100,6 @@ def test_write_moves_past_a_dead_endpoint(client_for, node_urls, test_vm):
     stop_vm(client_for, test_vm)
     run(client_for(DEAD, *node_urls), lambda pve: pve.power(test_vm, "start"))
     assert reaches_status(client_for, test_vm, "running")
-    stop_vm(client_for, test_vm)
 
 
 def test_console_works_through_every_node(client_for, node_urls, running_vm):

@@ -15,8 +15,9 @@ logger = logging.getLogger("vm_portal")
 
 POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
 MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
-# 止まったノードで待ち続けないよう、応答待ちより短くする
-CONNECT_SECONDS = 5
+REQUEST_SECONDS = 15
+# 切り替え先があるときは、止まったノードで待ち続けないよう短くする
+SWITCH_CONNECT_SECONDS = 5
 # 接続できなかった依頼は PVE に届いていない。TLS の検証の失敗も含み、トークンは送っていない
 NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout)
 # 基盤用の VM に付けるタグ。テナントへ渡さない
@@ -126,12 +127,13 @@ class PveHttp:
     def __init__(self, base_urls, token_id, token_secret, ca_file=None, transport=None):
         urls = (base_urls,) if isinstance(base_urls, str) else base_urls
         self._urls = tuple(url.rstrip("/") for url in urls)
+        self._active = tuple(range(len(self._urls)))
         self._current = 0
         self._auth = f"PVEAPIToken={token_id}={token_secret}"
         self.ssl_context = ssl.create_default_context(cafile=ca_file) if ca_file else None
         self._http = httpx.AsyncClient(
             headers={"Authorization": self._auth},
-            timeout=httpx.Timeout(15, connect=CONNECT_SECONDS),
+            timeout=httpx.Timeout(REQUEST_SECONDS, connect=SWITCH_CONNECT_SECONDS if len(self._urls) > 1 else REQUEST_SECONDS),
             follow_redirects=False,
             verify=self.ssl_context or True,
             transport=transport,
@@ -144,18 +146,24 @@ class PveHttp:
     async def aclose(self):
         await self._http.aclose()
 
+    def keep_endpoints(self, indexes):
+        """切り替え先を絞る。バージョンを確かめていない接続先へ依頼を送らないため。"""
+        self._active = tuple(indexes)
+        self._current = self._active[0]
+
     @staticmethod
     def _may_resend(method, error):
-        """別のノードへ送り直してよいか。変更の依頼は、届いていないと確定できるときだけ送り直す。"""
-        if isinstance(error.__cause__, NOT_DELIVERED):
+        """別のノードへ送り直してよいか。変更の依頼は、実行されていないと確定できるときだけ送り直す。"""
+        if isinstance(error.__cause__, NOT_DELIVERED) or error.status == 401:
             return True
-        return method == "GET" and not error.definitive
+        # 595 と 596 は、接続先から VM のノードへ届かないという応答で、他の接続先でも同じになる
+        return method == "GET" and (error.status is None or 500 < error.status < 595)
 
     async def _request(self, method, path, **kwargs):
         """接続先を順に試す。切り替えた接続先を使い続ける。"""
         first = self._current
-        for offset in range(len(self._urls)):
-            index = (first + offset) % len(self._urls)
+        position = self._active.index(first)
+        for index in self._active[position:] + self._active[:position]:
             try:
                 data = await self._request_at(index, method, path, **kwargs)
             except PveError as error:
@@ -163,11 +171,16 @@ class PveHttp:
                 if not self._may_resend(method, error):
                     raise
                 continue
-            if index != first:
+            # 切り替えの前に送った依頼が後から成功しても、位置を戻さない
+            if index != first and self._current == first:
                 self._current = index
                 logger.warning("PVE_API_URL の %d 番目へ切り替えました", index + 1)
             return data
         raise failure
+
+    async def _read_everywhere(self, path, **kwargs):
+        """全接続先の応答を返す。孤立したノードはクラスタの古い内容を返すので、ないと判断するときに使う。"""
+        return [await self._request_at(index, "GET", path, **kwargs) for index in self._active]
 
     async def _request_at(self, index, method, path, **kwargs):
         try:
@@ -206,8 +219,10 @@ class PveHaClient(PveHttp):
         rules = await self._request("GET", "/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
         return [rule for rule in rules if rule.get("type") == RESOURCE_AFFINITY]
 
-    async def affinity_rule_ids(self):
-        return {rule["rule"] for rule in await self.affinity_rules()}
+    async def rule_ids_on_every_endpoint(self):
+        """どれかの接続先にあるルールの ID を返す。届かない接続先があれば PveError になる。"""
+        replies = await self._read_everywhere("/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
+        return {rule["rule"] for rules in replies for rule in rules if rule.get("type") == RESOURCE_AFFINITY}
 
     @staticmethod
     def _rule_body(affinity, vmids):
@@ -249,6 +264,11 @@ class PveClient(PveHttp):
         """種類を問わず、クラスタで使われている VM ID を返す。"""
         resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
         return {resource.get("vmid") for resource in resources}
+
+    async def vmids_on_every_endpoint(self):
+        """どれかの接続先にある VM ID を返す。届かない接続先があれば PveError になる。"""
+        replies = await self._read_everywhere("/cluster/resources", params={"type": "vm"})
+        return {resource.get("vmid") for resources in replies for resource in resources}
 
     async def _held_at(self, path):
         """トークン自身がパスに持つ権限を {名前: 下位へ継承されるか} で返す。想定外の応答は権限なしとする。"""
