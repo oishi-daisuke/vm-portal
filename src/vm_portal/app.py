@@ -403,8 +403,10 @@ async def _finish_delete(state, row, actor_name):
                         audit("failed")
                     return
             else:
+                # 全 VM が見えないトークンでは、見えないだけの VM を削除済みと誤認する
+                visible = "VM.Audit" in await state.pve.token_privileges()
                 # 一度の欠落では判断しない
-                absent = absent + 1 if vmid not in await state.pve.all_vmids() else 0
+                absent = absent + 1 if visible and vmid not in await state.pve.all_vmids() else 0
                 if absent >= ABSENT_CHECKS:
                     await protection.forget_vm_rules(state, vmid, row["tenant"], actor_name)
                     audit("ok" if state.db.release(vmid, reservation) else "abandoned")
@@ -833,24 +835,36 @@ async def _check_token(state):
     highest = max((tenant["mode"] for tenant in state.db.tenants()), default=1)
     required = state.matrix.privileges_for_mode(highest)
     scoped = highest <= state.matrix.vm_acl_max_mode
+    vm_held = {}
     try:
         held = await state.pve.token_privileges()
-        missing = required - held
-        if missing and scoped:
+        if scoped and required - held:
             # VM ごとの ACL では、ポータルが扱う VM をそれぞれ確かめる
-            missing = frozenset()
             for vmid in state.db.ready_vmids():
-                missing |= required - await state.pve.vm_token_privileges(vmid)
+                vm_held[vmid] = await state.pve.vm_token_privileges(vmid)
     except PveError:
         logger.warning("PVE トークンの権限を確認できませんでした")
         return
-    if missing:
-        logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(missing))
+    if required - held and not scoped:
+        logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(required - held))
     if held - required:
         logger.warning("PVE トークンに最高モード %s では不要な権限があります: %s", highest, sorted(held - required))
-    if held and scoped:
+    if not required - held and held and scoped:
         logger.warning("PVE トークンの ACL が / にあります。最高モード %s なら VM ごとの ACL に絞れます", highest)
+    _warn_vm_acl(vm_held, required, highest)
     await _check_ha_token(state, highest)
+
+
+def _warn_vm_acl(vm_held, required, highest):
+    lacking = sorted(vmid for vmid, privileges in vm_held.items() if required - set(privileges))
+    if lacking:
+        logger.warning("PVE トークンの権限が最高モード %s に足りない VM があります。ACL を設定してください: %s", highest, lacking)
+    excess = set().union(*vm_held.values()) - required if vm_held else set()
+    if excess:
+        logger.warning("PVE トークンに最高モード %s では不要な権限があります: %s", highest, sorted(excess))
+    # 継承があると、ACL のない VM にも届く
+    if any(any(privileges.values()) for privileges in vm_held.values()):
+        logger.warning("PVE トークンの VM の権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
 async def _check_ha_token(state, highest):

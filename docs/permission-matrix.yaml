@@ -142,7 +142,7 @@ capabilities:
     evidence: schema
     expose: [vmid, name, status]
     hide: [node, pool, storage, tags, cpu, mem]
-    note: トークンは全 VM を参照できるため、所有権で必ず絞り込む。
+    note: トークンにはテナントの外の VM も見える（ACL が / のときは全 VM）ため、所有権で必ず絞り込む。
   vm.status:
     step: 1
     requirements: [REQ-101, REQ-104]

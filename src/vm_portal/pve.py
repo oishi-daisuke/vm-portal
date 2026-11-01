@@ -203,18 +203,20 @@ class PveClient(PveHttp):
         resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
         return {resource.get("vmid") for resource in resources}
 
+    async def _held_at(self, path):
+        """トークン自身がパスに持つ権限を {名前: 下位へ継承されるか} で返す。想定外の応答は権限なしとする。"""
+        permissions = await self._request("GET", "/access/permissions", params={"path": path})
+        held = permissions.get(path) if isinstance(permissions, dict) else None
+        return held if isinstance(held, dict) else {}
+
     async def token_privileges(self):
-        """トークン自身が / に持つ権限を返す。"""
-        permissions = await self._request("GET", "/access/permissions", params={"path": "/"})
+        """トークン自身が / に持ち、下位へ継承される権限を返す。"""
         # 値が 0 の権限は下位のパスへ継承されない
-        return frozenset(name for name, inherited in permissions.get("/", {}).items() if inherited)
+        return frozenset(name for name, inherited in (await self._held_at("/")).items() if inherited)
 
     async def vm_token_privileges(self, vmid):
-        """トークン自身が VM に持つ権限を返す。/ から継承した分も含む。"""
-        path = f"/vms/{vmid}"
-        permissions = await self._request("GET", "/access/permissions", params={"path": path})
-        # VM ごとの ACL は継承なしなので、値は 0 になる
-        return frozenset(permissions.get(path, {}))
+        """トークン自身が VM に持つ権限を {名前: 下位へ継承されるか} で返す。上位から継承した分も含む。"""
+        return await self._held_at(f"/vms/{vmid}")
 
     async def iso_exists(self, node, volid):
         storage = volid.split(":", 1)[0]

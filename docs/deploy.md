@@ -8,7 +8,11 @@
 
 PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のとおりで、提供する最高モードに合わせます。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。**トークンには有効期限を設定します。** 値は Unix 時間です。
 
-最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。**VM を削除すると ACL も消えます。** VM を作り直したら、ACL を設定し直してから `vm-unassign`、`vm-assign`、`desktop-bind` を実行します。ACL がない間、その VM のコンソールと電源は使えません。
+最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。ACL は `--propagate 0` にします。継承があるトークンでは、モードの引き上げと `vm-assign` を拒否します。
+
+**VM を削除すると ACL も消えます。** VM を作り直したら、ACL を設定し直してから、`desktop-unbind`、`vm-unassign`、`vm-assign`、`desktop-bind` の順に実行します。紐付けと割り当ては、作り直す前の VM の固有値を持っています。ACL がない間、その VM のコンソールと電源は使えません。
+
+`tenant-range` は他の VM が見えないと確かめられないので、`/` の ACL が必要です。VM ごとの ACL では拒否します。
 
 ```sh
 EXPIRE=$(date -d 'YYYY-MM-DD' +%s)
@@ -27,16 +31,24 @@ pveum acl modify / --users vm-portal@pve --roles VmPortal --propagate 1
 pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propagate 1
 ```
 
-### トークンの期限
-
-期限が切れると PVE が接続を拒否し（401）、ポータルは PVE の操作がすべて失敗します。起動もできません。ポータルからは期限を読めないので、期限の前に次の手順で更新します。
+`/` の ACL から VM ごとの ACL へ移るときは、最高モードを 1 以下に下げ、すべての VM に ACL を設定してから、`/` の ACL を削除します。
 
 ```sh
+pveum acl delete / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal
+pveum acl delete / --users vm-portal@pve --roles VmPortal
+```
+
+### トークンの期限
+
+期限が切れると PVE が接続を拒否し（401）、ポータルは PVE の操作がすべて失敗します。起動もできません。ポータルからは期限を読めないので、期限の前に次の手順で更新します。利用者の期限が切れてもトークンは使えなくなるので、両方を更新します。
+
+```sh
+EXPIRE=$(date -d 'YYYY-MM-DD' +%s)
 pveum user modify vm-portal@pve --expire "$EXPIRE"
 pveum user token modify vm-portal@pve portal-vm --expire "$EXPIRE"
 ```
 
-利用者の期限が切れてもトークンは使えなくなるので、両方を更新します。
+期限が切れた後でも、`tenant-mode` で特定のテナントのモードを下げる操作はできます。モードを上げる操作を含むと、権限を確かめられないので拒否します。
 
 モード 2 以上を提供する場合は、`.env` に `PORTAL_VM_NODES` と `PORTAL_VM_STORAGE` も設定します。
 

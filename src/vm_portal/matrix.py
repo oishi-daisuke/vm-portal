@@ -7,6 +7,8 @@ import yaml
 APPROVED = "approved"
 TOKEN = "portal-vm"
 HA_TOKEN = "portal-ha"
+# モード 2 以上は VM の作成に / の権限が必要になる
+VM_ACL_HIGHEST_MODE = 1
 
 
 class MatrixError(Exception):
@@ -56,6 +58,14 @@ def _token_privileges(data, token):
     return {int(step): frozenset(values) for step, values in privileges.items()}
 
 
+def _vm_acl_max_mode(data):
+    value = data.get("pve_tokens", {}).get(TOKEN, {}).get("vm_acl_max_mode", -1)
+    # type で比べ、true や "1" を数として受け入れない
+    if type(value) is not int or not -1 <= value <= VM_ACL_HIGHEST_MODE:
+        raise MatrixError(f"vm_acl_max_mode は -1 から {VM_ACL_HIGHEST_MODE} の整数にしてください: {value!r}")
+    return value
+
+
 def _expand(name, roles, seen=()):
     if name in seen:
         raise MatrixError(f"ロールの includes が循環しています: {name}")
@@ -90,5 +100,5 @@ def load_matrix(path):
         approved_steps=approved_steps,
         token_privileges=_token_privileges(data, TOKEN),
         ha_token_privileges=_token_privileges(data, HA_TOKEN),
-        vm_acl_max_mode=int(data.get("pve_tokens", {}).get(TOKEN, {}).get("vm_acl_max_mode", -1)),
+        vm_acl_max_mode=_vm_acl_max_mode(data),
     )

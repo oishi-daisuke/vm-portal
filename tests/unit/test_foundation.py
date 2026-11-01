@@ -243,7 +243,8 @@ class FakeAccess:
         return self.held
 
     def vm_privileges(self, vmid):
-        return self.held | frozenset(self.vm_held.get(vmid, ()))
+        # 実機と同じく、/ から継承した権限は 1、VM の ACL は 0
+        return {name: 1 for name in self.held} | dict(self.vm_held.get(vmid, {}))
 
     def ha_privileges(self):
         return self.ha_held
