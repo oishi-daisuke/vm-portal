@@ -1,4 +1,5 @@
 """環境変数から設定を読む。"""
+import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,13 +23,28 @@ def _origin(value):
     parts = urlsplit(value)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.path not in ("", "/"):
         raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください")
-    return f"{parts.scheme}://{parts.netloc}"
+    # ブラウザが送る Origin と同じ形にする。違うと変更操作がすべて 403 になる
+    return f"{parts.scheme}://{parts.netloc.lower().removesuffix(':443')}"
 
 
 def _https_url(value):
     if urlsplit(value).scheme != "https":
         raise ConfigError("PVE_API_URL は https:// で指定してください")
     return value.rstrip("/")
+
+
+def parse_trusted_proxies(value):
+    """転送ヘッダーを信頼する範囲を読む。全体を信頼すると、誰でも接続元を偽れる。"""
+    networks = []
+    for item in filter(None, (part.strip() for part in value.split(","))):
+        try:
+            network = ipaddress.ip_network(item)
+        except ValueError:
+            raise ConfigError("PORTAL_TRUSTED_PROXIES は IP アドレスか CIDR をカンマで区切って指定してください") from None
+        if network.prefixlen == 0:
+            raise ConfigError("PORTAL_TRUSTED_PROXIES にすべてのアドレスを含む範囲は指定できません")
+        networks.append(str(network))
+    return tuple(networks)
 
 
 @dataclass(frozen=True)
@@ -54,6 +70,7 @@ class Settings:
     vm_operation_seconds: float = 6 * 3600
     pve_ha_token_id: str = ""
     pve_ha_token_secret: str = field(default="", repr=False)
+    trusted_proxies: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env=None):
@@ -71,4 +88,5 @@ class Settings:
             backup_storage=env.get("PORTAL_BACKUP_STORAGE", "").strip() or env.get("PORTAL_VM_STORAGE", "").strip(),
             pve_ha_token_id=env.get("PVE_HA_TOKEN_ID", "").strip(),
             pve_ha_token_secret=env.get("PVE_HA_TOKEN_SECRET", "").strip(),
+            trusted_proxies=parse_trusted_proxies(env.get("PORTAL_TRUSTED_PROXIES", "")),
         )

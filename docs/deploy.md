@@ -128,6 +128,72 @@ python -m pytest tests/e2e
 
 未認証のアイドル接続で全体を止められないよう、ポータル全体の接続数には上限を設けません。代わりに、サービスの起動時に nftables で送信元ごとの同時接続を 64 本に制限します（`deploy/vm-portal.nft`）。ポートは規則に合わせて 8443 に固定しています。NAT の配下から多数の利用者が接続する場合は、規則の上限を見直してください。
 
+`PORTAL_TRUSTED_PROXIES` の範囲の送信元は、1 つのアドレスにつき 1024 本までです。利用者ごとの制限はプロキシで行います。
+
+## リバースプロキシの配下で動かす
+
+`.env` に次の 2 つを設定してデプロイします。別の配備先の設定は、リポジトリの外のファイルに書き、`PORTAL_DEPLOY_ENV` で指定できます。
+
+```sh
+PORTAL_ORIGIN=https://公開するホスト名
+PORTAL_TRUSTED_PROXIES=プロキシの IP アドレスか CIDR（カンマ区切り）
+```
+
+```sh
+PORTAL_DEPLOY_ENV=設定ファイルのパス bash scripts/deploy.sh
+```
+
+- `PORTAL_ORIGIN` はブラウザのアドレス欄と同じ値にします。違うとログインが 403 になります。省略すると `https://<IP アドレス>:8443` です。
+- `PORTAL_TRUSTED_PROXIES` は、ポータルへ接続してくるプロキシの範囲だけにします。全体を含む範囲（`0.0.0.0/0`、`::/0`）は起動時に拒否します。
+- `PORTAL_TRUSTED_PROXIES` を設定すると、範囲の外から 8443 番への接続を落とします。ポータルの VM の中からの接続と SSH は影響を受けません。
+- 設定を変えるときは、デプロイし直すか、`/etc/vm-portal/portal.env` を変えてサービスを再起動します。規則も同時に変わります。
+- **設定を忘れると、全員がプロキシの IP アドレスになります。** 1 人の 5 回の失敗で、同じ利用者名がプロキシ全体からロックされます。ログインの失敗が全体で 1 分に 30 回を超えると、全員が 429 になります。
+
+### プロキシの設定
+
+ポータルが必要とする動作は次のとおりです。nginx の例を続けて示します。
+
+- **`X-Forwarded-For` を必ず上書きするか追記する。** nginx は指定がなければ利用者のヘッダーをそのまま転送します。その場合は誰でも接続元を偽れ、ロックと制限を回避でき、監査ログの送信元も誤ります。
+- `Origin` を変更しない。
+- WebSocket を中継する。接続を切るまでの時間は、コンソールの上限（4 時間）より長くする。
+- 利用者ごとの回数と同時接続数を制限する。ポータルからは、プロキシの先の接続数を制限できません。
+- 8443 番への経路をプロキシの範囲に限る。ポータルの規則に加えた多層の防御です。
+
+```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    # listen、server_name、証明書の設定は環境に合わせる
+    location / {
+        proxy_pass https://ポータルの IP アドレス:8443;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_read_timeout 5h;
+        proxy_send_timeout 5h;
+    }
+}
+```
+
+プロキシが複数段のときは `$proxy_add_x_forwarded_for` を使い、すべての段の範囲を `PORTAL_TRUSTED_PROXIES` に入れます。
+
+ポータルの証明書は自己署名です。プロキシで検証する場合は、VM の `/etc/vm-portal/tls.crt` をプロキシへ渡します。証明書のサブジェクト代替名は、`PORTAL_SSH_TARGET` の IP アドレスです。
+
+### 切り替えの後の確認
+
+偽の `X-Forwarded-For` を付けて、誤ったパスワードでログインします。
+
+```sh
+curl -si https://公開するホスト名/api/login -H 'Origin: https://公開するホスト名' -H 'Content-Type: application/json' -H 'X-Forwarded-For: 203.0.113.99' -d '{"username":"存在しない利用者名","password":"wrong-password"}'
+```
+
+応答が 401 であること、監査ログの最後の行の `source_ip` が、実行した端末の公開アドレスであることを確かめます。`203.0.113.99` やプロキシの IP アドレスなら、プロキシの設定を直します。
+
 ## 結果が不明な作成と削除
 
 PVE への依頼が途中で切れると、VM ができたか分かりません。誤って別の VM を取り込まないよう、作成の予約は「作成中」のまま残し、ログに警告を出します。VM の有無を確認し、`vm-unassign` で解除します。VM ができていて利用者に渡す場合は、続けて `vm-assign` します。

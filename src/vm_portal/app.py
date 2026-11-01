@@ -1,6 +1,7 @@
 """HTTP API。経路は secured() でのみ登録し、既定で拒否する。"""
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import sqlite3
 import time
@@ -108,8 +109,13 @@ class Actor:
     session_hash: str
 
 
-def client_ip(request):
-    return request.client.host if request.client else None
+def client_ip(connection):
+    """接続元の IP アドレスを返す。転送ヘッダーの値は検証し、形式の違う値で監査ログやログインの制限を崩させない。"""
+    try:
+        address = ipaddress.ip_address(connection.client.host if connection.client else None)
+    except ValueError:
+        return None
+    return None if getattr(address, "scope_id", None) else str(address)
 
 
 def session_actor(state, cookies):
@@ -698,7 +704,7 @@ async def _serve_console(websocket):
     path = websocket.url.path
     grant = state.console_grants.redeem(path.removeprefix(CONSOLE_PATH)) if path.startswith(CONSOLE_PATH) else None
     actor = session_actor(state, websocket.cookies)
-    ip = websocket.client.host if websocket.client else None
+    ip = client_ip(websocket)
     if actor is None:
         # 匿名の接続で監査ログを増やされないよう、記録せずに拒否する
         await websocket.close(code=1008)
