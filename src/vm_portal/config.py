@@ -45,10 +45,30 @@ def _origin(value):
     return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
 
-def _https_url(value):
-    if urlsplit(value).scheme != "https":
-        raise ConfigError("PVE_API_URL は https:// で指定してください")
+def _api_url(value):
+    # 値はトークンの送り先で、シェルで読む portal.env にも入る
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme != "https" or re.search(r"[\s@%]", value)
+            or parts.path not in ("", "/") or parts.query or parts.fragment
+        ):
+            raise ValueError(value)
+        _origin_host(parts.hostname or "")
+        parts.port  # 範囲の外なら ValueError になる
+    except ValueError:
+        raise ConfigError(
+            "PVE_API_URL は https://ホスト[:ポート] を空白なしのカンマで区切って指定してください"
+        ) from None
     return value.rstrip("/")
+
+
+def parse_api_urls(value):
+    """PVE API の接続先を読む。どの接続先にもトークンを送るので、同じクラスタのノードだけを書く。"""
+    urls = tuple(dict.fromkeys(_api_url(item) for item in value.strip().split(",") if item))
+    if not urls:
+        raise ConfigError("環境変数 PVE_API_URL がありません")
+    return urls
 
 
 def _trusted_network(item):
@@ -82,7 +102,7 @@ def parse_trusted_proxies(value):
 
 @dataclass(frozen=True)
 class Settings:
-    pve_api_url: str
+    pve_api_urls: tuple[str, ...]
     pve_token_id: str
     pve_token_secret: str = field(repr=False)
     pve_ca_file: str
@@ -109,7 +129,7 @@ class Settings:
     def from_env(cls, env=None):
         env = os.environ if env is None else env
         return cls(
-            pve_api_url=_https_url(_required(env, "PVE_API_URL")),
+            pve_api_urls=parse_api_urls(_required(env, "PVE_API_URL")),
             pve_token_id=_required(env, "PVE_TOKEN_ID"),
             pve_token_secret=_required(env, "PVE_TOKEN_SECRET"),
             pve_ca_file=_required(env, "PVE_CA_FILE"),

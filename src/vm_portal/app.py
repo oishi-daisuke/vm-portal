@@ -898,23 +898,33 @@ def _security_headers(response, settings):
     response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
+async def _check_endpoints(client, minimum):
+    """切り替え先も含めて確かめる。止まっているノードがあっても、残りのノードで起動する。"""
+    versions = await client.endpoint_versions()
+    if not any(versions):
+        raise PveError("PVE_API_URL のどの接続先も使えません")
+    for position, version in enumerate(versions, 1):
+        if version is None:
+            logger.warning("PVE_API_URL の %d 番目を使えません。切り替え先になりません", position)
+        elif not supports(version, minimum):
+            raise RuntimeError(f"PVE {minimum} 以降が必要です（PVE_API_URL の {position} 番目: {version}）")
+
+
 def create_app(settings=None, pve=None, db=None, pve_ha=None):
     settings = settings or Settings.from_env()
     matrix = load_matrix(settings.matrix_file)
     client = pve or PveClient(
-        settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
+        settings.pve_api_urls, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
     )
     ha_client = pve_ha
     if ha_client is None and settings.pve_ha_token_secret:
         ha_client = PveHaClient(
-            settings.pve_api_url, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
+            settings.pve_api_urls, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
         )
 
     @asynccontextmanager
     async def lifespan(app):
-        version = await client.version()
-        if not supports(version, matrix.pve_minimum):
-            raise RuntimeError(f"PVE {matrix.pve_minimum} 以降が必要です（接続先: {version}）")
+        await _check_endpoints(client, matrix.pve_minimum)
         await _check_token(app.state)
         _resume_unfinished(app.state)
         yield

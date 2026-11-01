@@ -6,7 +6,7 @@ import time
 import pytest
 
 from tests.live import create_test_vm, destroy_test_vm, free_test_vmids, ssh
-from vm_portal.config import REPO_ROOT
+from vm_portal.config import REPO_ROOT, parse_api_urls
 from vm_portal.matrix import load_matrix
 from vm_portal.pve import PveClient, PveError
 
@@ -60,7 +60,7 @@ def scoped_factory(env, ca_file, test_vm):
         pve_ssh(f"pveum acl modify /vms/{test_vm} --tokens '{TOKEN_ID}' --roles {ROLE} --propagate 0")
 
         def factory():
-            return PveClient(env["PVE_API_URL"], TOKEN_ID, created["value"], ca_file)
+            return PveClient(parse_api_urls(env["PVE_API_URL"]), TOKEN_ID, created["value"], ca_file)
 
         factory.short_token = lambda seconds: json.loads(pve_ssh(
             f"pveum user token add {USER} {SHORT} --privsep 1 --expire {pve_now(env) + seconds} --output-format json"
@@ -180,7 +180,7 @@ def test_acl_is_removed_with_the_vm(env, scoped_factory):
 
 def test_expired_token_is_refused(env, ca_file, scoped_factory):
     secret = scoped_factory.short_token(3)
-    client = lambda: PveClient(env["PVE_API_URL"], f"{USER}!{SHORT}", secret, ca_file)
+    client = lambda: PveClient(parse_api_urls(env["PVE_API_URL"]), f"{USER}!{SHORT}", secret, ca_file)
     time.sleep(6)
     with pytest.raises(PveError) as error:
         run(lambda pve: pve.version(), client)

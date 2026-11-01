@@ -44,7 +44,8 @@ REMOTE
   | "${SSH[@]}" "$TARGET" sudo install -m 644 /dev/stdin /etc/vm-portal/pve-root-ca.pem
 
 {
-  echo "PVE_API_URL=$(value PVE_API_URL)"
+  # portal.env は vm-portal-admin がシェルで読むので、空白を残さない
+  echo "PVE_API_URL=$(value PVE_API_URL | tr -d '[:space:]')"
   echo "PVE_TOKEN_ID=$(value PVE_TOKEN_ID)"
   echo "PVE_TOKEN_SECRET=$(value PVE_TOKEN_SECRET)"
   echo "PVE_CA_FILE=/etc/vm-portal/pve-root-ca.pem"
