@@ -10,7 +10,7 @@ PVE に専用の利用者とトークンを作ります。権限は[権限マト
 
 最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。ACL は `--propagate 0` にします。継承があるトークンでは、モードの引き上げと `vm-assign` を拒否します。
 
-**VM を削除すると ACL も消えます。** VM を作り直したら、ACL を設定し直してから、`desktop-unbind`、`vm-unassign`、`vm-assign`、`desktop-bind` の順に実行します。紐付けと割り当ては、作り直す前の VM の固有値を持っています。ACL がない間、その VM のコンソールと電源は使えません。
+**VM を削除すると ACL も消えます。** VM を作り直したら、ACL を設定し直してから、`desktop-unbind`、`vm-unassign`、`vm-assign`、`desktop-bind` の順に実行します。割り当ては作り直す前の VM の固有値を持っているので、登録し直します。`desktop-unbind` と `desktop-bind` は、紐付けがある VM のときだけ実行します。ACL がない間、その VM のコンソールと電源は使えません。
 
 `tenant-range` は他の VM が見えないと確かめられないので、`/` の ACL が必要です。VM ごとの ACL では拒否します。
 
@@ -31,7 +31,7 @@ pveum acl modify / --users vm-portal@pve --roles VmPortal --propagate 1
 pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propagate 1
 ```
 
-`/` の ACL から VM ごとの ACL へ移るときは、最高モードを 1 以下に下げ、すべての VM に ACL を設定してから、`/` の ACL を削除します。
+`/` の ACL から VM ごとの ACL へ移るときは、最高モードを 1 以下に下げ、作成中と削除中の VM を片付け、すべての VM に ACL を設定してから、`/` の ACL を削除します。ロールの権限も `token-privileges` の内容に絞ります。
 
 ```sh
 pveum acl delete / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal
@@ -94,7 +94,7 @@ sudo vm-portal-admin user-add 利用者名 --tenant テナント名 --role step1
 sudo vm-portal-admin vm-assign VMのID --tenant テナント名
 ```
 
-- `vm-assign` は PVE から VM の UUID を読み、一緒に登録します。VM を作り直したら、`vm-unassign` してから登録し直します。
+- `vm-assign` は PVE から VM の UUID を読み、一緒に登録します。VM を作り直したら、`vm-unassign` してから登録し直します。デスクトップに紐付いた VM は、先に `desktop-unbind` します。
 - タグ `vm-portal-infra` の付いた VM は割り当てられません。
 - 対象がないコマンドは、エラーで終了します。
 
@@ -236,6 +236,8 @@ curl -si https://公開するホスト名/api/login -H 'Origin: https://公開�
 ## 結果が不明な作成と削除
 
 PVE への依頼が途中で切れると、VM ができたか分かりません。誤って別の VM を取り込まないよう、作成の予約は「作成中」のまま残し、ログに警告を出します。VM の有無を確認し、`vm-unassign` で解除します。VM ができていて利用者に渡す場合は、続けて `vm-assign` します。
+
+削除は、トークンにその VM の `VM.Audit` があるときだけ、VM の有無で完了を判断します。権限がなければ、VM が見えないだけかもしれないので「削除中」のまま残し、ログに警告と監査ログの `timeout` を残します。VM が残っているなら、権限を戻してサービスを再起動すると、使える状態に戻ります。VM が消えているなら、`vm-unassign` で解除します。
 
 ## HA とアフィニティの運用（モード 3）
 

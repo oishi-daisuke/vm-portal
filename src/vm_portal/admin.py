@@ -140,32 +140,37 @@ def _is_raising(args, db):
     return any(tenant["mode"] < args.mode for tenant in tenants)
 
 
-def _check_vm_acl(vmid, required, pve):
+def _check_root_privileges(mode, matrix, pve):
+    """/ の権限を確かめ、足りない権限を返す。VM ごとの ACL を認めないモードで足りなければ拒否する。"""
+    missing = matrix.privileges_for_mode(mode) - pve.privileges()
+    if missing and mode > matrix.vm_acl_max_mode:
+        # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
+        raise SystemExit(
+            f"PVE トークンの権限が足りません: {sorted(missing)}。"
+            f"先に token-privileges {mode} の内容を PVE のロールへ設定してください"
+        )
+    return missing
+
+
+def _check_vm_acl(vmid, mode, matrix, pve):
+    root_missing = _check_root_privileges(mode, matrix, pve)
     held = pve.vm_privileges(vmid)
-    missing = required - set(held)
+    missing = matrix.privileges_for_mode(mode) - set(held)
     if missing:
         raise SystemExit(f"PVE トークンの VM {vmid} への権限が足りません: {sorted(missing)}。先に VM の ACL を設定してください")
     # / の権限で足りないトークンに継承があると、ACL のない VM にも届く
-    if any(held.values()) and required - pve.privileges():
+    if root_missing and any(held.values()):
         raise SystemExit(f"PVE トークンの VM {vmid} の権限が継承されています。ACL を propagate 0 にしてください")
 
 
 def _check_mode_privileges(args, db, matrix, pve):
-    required = matrix.privileges_for_mode(args.mode)
-    missing = required - pve.privileges()
-    if not missing:
+    if not _check_root_privileges(args.mode, matrix, pve):
         return
-    if args.mode > matrix.vm_acl_max_mode:
-        # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
-        raise SystemExit(
-            f"PVE トークンの権限が足りません: {sorted(missing)}。"
-            f"先に token-privileges {args.mode} の内容を PVE のロールへ設定してください"
-        )
     # VM ごとの ACL では、モードが上がるテナントの VM をそれぞれ確かめる。VM がなければ vm-assign で確かめる
     for tenant in db.tenants():
         if tenant["mode"] < args.mode and (args.all or tenant["name"] == args.tenant):
             for vmid in db.ready_vmids(tenant["id"]):
-                _check_vm_acl(vmid, required, pve)
+                _check_vm_acl(vmid, args.mode, matrix, pve)
 
 
 def _set_mode(args, db, matrix, pve):
@@ -300,7 +305,7 @@ def _apply(args, db, matrix, pve):
                 raise SystemExit(f"他のテナントの VM ID の範囲にあります: {args.vmid}")
             # ACL がないと VM が見えず、VM がないように見えるので、先に確かめる
             mode = next(tenant["mode"] for tenant in db.tenants() if tenant["name"] == args.tenant)
-            _check_vm_acl(args.vmid, matrix.privileges_for_mode(mode), pve)
+            _check_vm_acl(args.vmid, mode, matrix, pve)
             identity, memory_mb, disk_gb = _assign_values(args.vmid, pve)
             db.assign_vm(args.vmid, tenant_id, identity, memory_mb, disk_gb)
             return f"vm:{args.vmid}", args.tenant, "ok"

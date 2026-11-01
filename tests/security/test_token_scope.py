@@ -1,4 +1,5 @@
 """VM ごとの ACL のトークン（REQ-015）。"""
+import asyncio
 import logging
 import time
 from dataclasses import replace
@@ -117,6 +118,14 @@ def test_inherited_vm_privileges_are_refused(db):
     assert mode_of(db, "tenant-a") == 0
 
 
+def test_raise_does_not_check_other_tenants(db):
+    # tenant-b の VM に ACL がなくても、tenant-a の引き上げは止まらない
+    db.set_tenant_mode("tenant-a", 0)
+    db.set_tenant_mode("tenant-b", 0)
+    admin.run(["tenant-mode", "1", "--tenant", "tenant-a"], db, MATRIX, scoped())
+    assert (mode_of(db, "tenant-a"), mode_of(db, "tenant-b")) == (1, 0)
+
+
 def test_lowering_all_checks_only_tenants_being_raised(db):
     # tenant-a は下がるだけなので、ACL がなくても緊急の引き下げを止めない
     db.set_tenant_mode("tenant-a", 2)
@@ -191,6 +200,72 @@ def test_invisible_vm_keeps_its_affinity_rule(tmp_path, fake_pve, db):
     assert not [entry for entry in db.audit_entries() if entry["action"] == "vm.affinity.delete"]
 
 
+def assert_not_released(db, tenant_id):
+    assert db.owned_vm(tenant_id, 9001) is not None
+    assert "ok" not in [entry["result"] for entry in db.audit_entries() if entry["action"] == "vm.delete"]
+
+
+def test_invisible_vm_with_partial_root_acl_is_not_treated_as_deleted(tmp_path, fake_pve, db):
+    # / に権限があっても、VM.Audit がなければ一覧に出ない
+    tenant_id = deleting_row(db)
+    fake_pve.token_privilege_names = ["VM.Console"]
+    fake_pve.visible_vmids = set()
+    run_portal_briefly(tmp_path, fake_pve, db)
+    assert_not_released(db, tenant_id)
+
+
+def test_invisible_vm_with_root_acl_without_inherit_is_not_treated_as_deleted(tmp_path, fake_pve, db):
+    # / の propagate 0 は VM に届かない
+    tenant_id = deleting_row(db)
+    fake_pve.token_privilege_names = []
+    fake_pve.root_uninherited_names = sorted(MODE_1)
+    fake_pve.visible_vmids = set()
+    run_portal_briefly(tmp_path, fake_pve, db)
+    assert_not_released(db, tenant_id)
+
+
+def test_vm_with_no_access_is_not_treated_as_deleted(tmp_path, fake_pve, db):
+    tenant_id = deleting_row(db)
+    fake_pve.vm_no_access = {9001}
+    fake_pve.visible_vmids = set(fake_pve.vms) - {9001}
+    run_portal_briefly(tmp_path, fake_pve, db)
+    assert_not_released(db, tenant_id)
+
+
+def test_unresolved_delete_warns_the_operator(tmp_path, fake_pve, db, caplog):
+    deleting_row(db)
+    fake_pve.token_privilege_names = []
+    fake_pve.visible_vmids = set()
+    with caplog.at_level(logging.WARNING):
+        run_portal_briefly(tmp_path, fake_pve, db)
+    assert any("9001" in record.getMessage() and "削除" in record.getMessage() for record in caplog.records)
+
+
+def test_delete_is_released_after_visibility_returns(tmp_path, fake_pve, db):
+    # 権限の確認に失敗している間は解放せず、回復したら完了する
+    tenant_id = deleting_row(db)
+    fake_pve.permissions_error = True
+    del fake_pve.vms[9001]
+    run_portal_briefly(tmp_path, fake_pve, db)
+    assert_not_released(db, tenant_id)
+    fake_pve.permissions_error = False
+    run_portal_briefly(tmp_path, fake_pve, db)
+    assert db.owned_vm(tenant_id, 9001) is None
+
+
+def test_token_privileges_ignore_acl_without_inherit(fake_pve):
+    fake_pve.token_privilege_names = ["VM.Audit"]
+    fake_pve.root_uninherited_names = ["VM.Console"]
+
+    async def call():
+        client = fake_pve.client()
+        try:
+            return await client.token_privileges()
+        finally:
+            await client.aclose()
+    assert asyncio.run(call()) == {"VM.Audit"}
+
+
 def test_vm_absent_with_view_of_all_vms_is_released(tmp_path, fake_pve, db):
     tenant_id = deleting_row(db)
     del fake_pve.vms[9001]
@@ -239,6 +314,31 @@ def test_assign_is_refused_with_inherited_privileges(db):
     assert 9020 not in db.ready_vmids()
 
 
+def test_assign_to_mode_2_tenant_is_refused_with_vm_acl_only(db):
+    # VM の ACL だけではモード 2 を提供できない。案内はロールの設定にする
+    db.set_tenant_mode("tenant-a", 2)
+    pve = scoped((9020,), held=MATRIX.privileges_for_mode(2))
+    with pytest.raises(SystemExit, match="token-privileges 2"):
+        admin.run(["vm-assign", "9020", "--tenant", "tenant-a"], db, MATRIX, pve)
+    assert 9020 not in db.ready_vmids()
+
+
+def test_assign_is_refused_when_matrix_denies_vm_acl(db, tmp_path):
+    text = (REPO_ROOT / "docs" / "permission-matrix.yaml").read_text(encoding="utf-8")
+    path = tmp_path / "matrix.yaml"
+    path.write_text(text.replace("vm_acl_max_mode: 1", "vm_acl_max_mode: -1"), encoding="utf-8")
+    with pytest.raises(SystemExit, match="token-privileges 1"):
+        admin.run(["vm-assign", "9020", "--tenant", "tenant-a"], db, load_matrix(path), scoped((9020,)))
+    assert 9020 not in db.ready_vmids()
+
+
+def test_assign_is_refused_with_no_access_under_root_acl(db):
+    pve = FakeAccess(privileges=MODE_1)
+    pve.vm_privileges = lambda _vmid: {}
+    with pytest.raises(SystemExit, match="VM 9020 への権限が足りません"):
+        admin.run(["vm-assign", "9020", "--tenant", "tenant-a"], db, MATRIX, pve)
+
+
 def test_assign_with_root_acl_is_not_refused(db):
     admin.run(["vm-assign", "9020", "--tenant", "tenant-a"], db, MATRIX, FakeAccess(privileges=MODE_1))
     assert 9020 in db.ready_vmids()
@@ -269,6 +369,22 @@ def test_cli_does_not_suggest_vm_acl_above_mode_1(db, capsys):
 
 def all_ready_acl(db, held=MODE_1, inherited=0):
     return scoped(db.ready_vmids(), held, inherited)
+
+
+def test_cli_does_not_suggest_vm_acl_with_partial_root_acl(db, capsys):
+    pve = scoped(db.ready_vmids())
+    pve.held = frozenset({"VM.Audit"})
+    db.set_tenant_mode("tenant-a", 2)
+    admin.run(["tenant-mode", "1", "--tenant", "tenant-a"], db, MATRIX, pve)
+    assert "VM ごとの ACL に絞れます" not in capsys.readouterr().out
+
+
+def test_startup_does_not_suggest_vm_acl_with_partial_root_acl(tmp_path, fake_pve, db, caplog):
+    fake_pve.token_privilege_names = ["VM.Audit"]
+    fake_pve.vm_privilege_names = {vmid: sorted(MODE_1) for vmid in db.ready_vmids()}
+    with caplog.at_level(logging.WARNING):
+        start_portal(tmp_path, fake_pve, db)
+    assert not any("VM ごとの ACL に絞れます" in message for message in token_warnings(caplog))
 
 
 def test_cli_warns_about_excess_on_vm_acl(db, capsys):
@@ -380,6 +496,14 @@ def test_startup_survives_unexpected_permission_response(tmp_path, fake_pve, db,
         start_portal(tmp_path, fake_pve, db)
     # 権限なしとして扱うので、足りないと警告する
     assert any("足りない" in message for message in token_warnings(caplog))
+
+
+@pytest.mark.parametrize("raw", [[1], "text", 1])
+def test_startup_survives_response_that_is_not_an_object(tmp_path, fake_pve, db, caplog, raw):
+    fake_pve.permissions_raw = raw
+    with caplog.at_level(logging.WARNING):
+        start_portal(tmp_path, fake_pve, db)
+    assert any("確認できませんでした" in message for message in token_warnings(caplog))
 
 
 # 漏えい

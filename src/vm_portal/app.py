@@ -403,8 +403,8 @@ async def _finish_delete(state, row, actor_name):
                         audit("failed")
                     return
             else:
-                # 全 VM が見えないトークンでは、見えないだけの VM を削除済みと誤認する
-                visible = "VM.Audit" in await state.pve.token_privileges()
+                # VM.Audit がなければ一覧に出ないので、見えないだけの VM を削除済みと誤認する
+                visible = "VM.Audit" in await state.pve.vm_token_privileges(vmid)
                 # 一度の欠落では判断しない
                 absent = absent + 1 if visible and vmid not in await state.pve.all_vmids() else 0
                 if absent >= ABSENT_CHECKS:
@@ -420,6 +420,7 @@ async def _finish_delete(state, row, actor_name):
             state.db.cancel_deleting(vmid, reservation)
     except PveError:
         pass
+    logger.warning("VM の削除の結果を確かめられませんでした。管理者の確認が必要です: %s", vmid)
     audit("timeout")
 
 

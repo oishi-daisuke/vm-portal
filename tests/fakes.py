@@ -123,6 +123,10 @@ class FakePve:
         self.visible_vmids = None
         self.permissions_error = False
         self.permissions_body = None
+        self.permissions_raw = None
+        # / の propagate 0 の権限と、VM の NoAccess
+        self.root_uninherited_names = []
+        self.vm_no_access = set()
         self.ha_resources = {}
         # 管理者が作ったルール。利用者に見せない
         self.ha_rules = {
@@ -183,12 +187,18 @@ class FakePve:
                 return httpx.Response(500, json={"errors": "failure"})
             if self.permissions_body is not None:
                 return httpx.Response(200, json={"data": self.permissions_body})
+            if self.permissions_raw is not None:
+                return httpx.Response(200, json=self.permissions_raw)
             target = request.url.params.get("path", "/")
             held = {name: 1 for name in self.token_privilege_names}
-            if target.startswith("/vms/"):
+            if target == "/":
+                held |= {name: 0 for name in self.root_uninherited_names}
+            else:
                 vmid = int(target.removeprefix("/vms/"))
                 held |= {name: 0 for name in self.vm_privilege_names.get(vmid, ())}
                 held |= {name: 1 for name in self.vm_inherited_names.get(vmid, ())}
+                if vmid in self.vm_no_access:
+                    held = {}
             return httpx.Response(200, json={"data": {target: held}})
         parts = path.strip("/").split("/")
         if parts[:1] == ["nodes"] and parts[2] == "qemu" and parts[4:5] == ["snapshot"]:

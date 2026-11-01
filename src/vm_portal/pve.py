@@ -141,7 +141,7 @@ class PveHttp:
             raise PveError(f"{method} {path}: HTTP {response.status_code}", status=response.status_code)
         try:
             return response.json()["data"]
-        except (ValueError, KeyError) as error:
+        except (ValueError, KeyError, TypeError) as error:
             raise PveError(f"{method} {path}: 応答を解釈できません") from error
 
 
