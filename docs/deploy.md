@@ -8,7 +8,7 @@
 
 PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のとおりで、提供する最高モードに合わせます。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。**トークンには有効期限を設定します。** 値は Unix 時間です。
 
-最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。VM を作り直しても、VM ID が同じなら ACL は残ります。
+最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。**VM を削除すると ACL も消えます。** VM を作り直したら、ACL を設定し直してから `vm-unassign`、`vm-assign`、`desktop-bind` を実行します。ACL がない間、その VM のコンソールと電源は使えません。
 
 ```sh
 EXPIRE=$(date -d 'YYYY-MM-DD' +%s)

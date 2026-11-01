@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from tests.live import ssh
+from tests.live import create_test_vm, destroy_test_vm, free_test_vmids, ssh
 from vm_portal.config import REPO_ROOT
 from vm_portal.matrix import load_matrix
 from vm_portal.pve import PveClient, PveError
@@ -121,6 +121,22 @@ def test_scoped_token_cannot_reach_node_shell(scoped_factory, pve_factory, test_
     with pytest.raises(PveError) as error:
         run(lambda pve: pve._request("POST", f"/nodes/{node}/{name}"), scoped_factory)
     assert error.value.status == 403
+
+
+def test_acl_is_removed_with_the_vm(env, scoped_factory):
+    # VM ID を再利用しても権限は残らない。作り直したら ACL の再設定が必要になる
+    def has_acl(vmid):
+        entries = json.loads(ssh(env, env["PVE_SSH_TARGET"], "pveum acl list --output-format json"))
+        return any(entry["path"] == f"/vms/{vmid}" and entry["ugid"] == USER for entry in entries)
+
+    vmid = free_test_vmids(env)[0]
+    create_test_vm(env, vmid, "vm-portal-contract-acl")
+    try:
+        ssh(env, env["PVE_SSH_TARGET"], f"pveum acl modify /vms/{vmid} --users {USER} --roles {ROLE} --propagate 0")
+        assert has_acl(vmid)
+    finally:
+        destroy_test_vm(env, vmid)
+    assert not has_acl(vmid)
 
 
 def test_expired_token_is_refused(env, ca_file, scoped_factory):
