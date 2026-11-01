@@ -832,15 +832,24 @@ async def _check_token(state):
     """モードとトークンの権限のずれを記録する。ポータル全体は止めない。"""
     highest = max((tenant["mode"] for tenant in state.db.tenants()), default=1)
     required = state.matrix.privileges_for_mode(highest)
+    scoped = highest <= state.matrix.vm_acl_max_mode
     try:
         held = await state.pve.token_privileges()
+        missing = required - held
+        if missing and scoped:
+            # VM ごとの ACL では、ポータルが扱う VM をそれぞれ確かめる
+            missing = frozenset()
+            for vmid in state.db.ready_vmids():
+                missing |= required - await state.pve.vm_token_privileges(vmid)
     except PveError:
         logger.warning("PVE トークンの権限を確認できませんでした")
         return
-    if required - held:
-        logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(required - held))
+    if missing:
+        logger.warning("PVE トークンの権限が最高モード %s に足りません: %s", highest, sorted(missing))
     if held - required:
         logger.warning("PVE トークンに最高モード %s では不要な権限があります: %s", highest, sorted(held - required))
+    if held and scoped:
+        logger.warning("PVE トークンの ACL が / にあります。最高モード %s なら VM ごとの ACL に絞れます", highest)
     await _check_ha_token(state, highest)
 
 

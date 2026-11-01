@@ -21,6 +21,8 @@ class Matrix:
     approved_steps: frozenset[int]
     token_privileges: dict[int, frozenset[str]]
     ha_token_privileges: dict[int, frozenset[str]]
+    # マトリクスに書かれていなければ、VM ごとの ACL を認めない
+    vm_acl_max_mode: int = -1
 
     def capabilities_for(self, roles, mode):
         """ロールが持つ capability のうち、モード以下のステップのものを返す。"""
@@ -88,4 +90,5 @@ def load_matrix(path):
         approved_steps=approved_steps,
         token_privileges=_token_privileges(data, TOKEN),
         ha_token_privileges=_token_privileges(data, HA_TOKEN),
+        vm_acl_max_mode=int(data.get("pve_tokens", {}).get(TOKEN, {}).get("vm_acl_max_mode", -1)),
     )

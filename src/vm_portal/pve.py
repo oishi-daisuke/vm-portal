@@ -209,6 +209,13 @@ class PveClient(PveHttp):
         # 値が 0 の権限は下位のパスへ継承されない
         return frozenset(name for name, inherited in permissions.get("/", {}).items() if inherited)
 
+    async def vm_token_privileges(self, vmid):
+        """トークン自身が VM に持つ権限を返す。/ から継承した分も含む。"""
+        path = f"/vms/{vmid}"
+        permissions = await self._request("GET", "/access/permissions", params={"path": path})
+        # VM ごとの ACL は継承なしなので、値は 0 になる
+        return frozenset(permissions.get(path, {}))
+
     async def iso_exists(self, node, volid):
         storage = volid.split(":", 1)[0]
         content = await self._request("GET", f"/nodes/{node}/storage/{storage}/content", params={"content": "iso"})

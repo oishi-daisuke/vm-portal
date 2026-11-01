@@ -140,12 +140,33 @@ def _is_raising(args, db):
     return any(tenant["mode"] < args.mode for tenant in tenants)
 
 
+def _missing_privileges(args, db, matrix, pve):
+    required = matrix.privileges_for_mode(args.mode)
+    missing = required - pve.privileges()
+    if not missing or args.mode > matrix.vm_acl_max_mode:
+        return missing
+    # VM ごとの ACL では、対象のテナントの VM をそれぞれ確かめる。VM がなければ vm-assign で確かめる
+    missing = frozenset()
+    for tenant in db.tenants():
+        if args.all or tenant["name"] == args.tenant:
+            for vmid in db.ready_vmids(tenant["id"]):
+                missing |= required - pve.vm_privileges(vmid)
+    return missing
+
+
+def _check_vm_privileges(vmid, tenant_name, db, matrix, pve):
+    mode = next(tenant["mode"] for tenant in db.tenants() if tenant["name"] == tenant_name)
+    missing = matrix.privileges_for_mode(mode) - pve.vm_privileges(vmid)
+    if missing:
+        raise SystemExit(f"PVE トークンのこの VM への権限が足りません: {sorted(missing)}。先に VM の ACL を設定してください")
+
+
 def _set_mode(args, db, matrix, pve):
     if args.mode not in matrix.approved_steps:
         raise SystemExit(f"モード {args.mode} は権限マトリクスで承認されていません")
     if _is_raising(args, db):
         # 権限が足りなければ、PVE の操作が失敗するだけの状態になるため引き上げを拒否する
-        missing = matrix.privileges_for_mode(args.mode) - pve.privileges()
+        missing = _missing_privileges(args, db, matrix, pve)
         if missing:
             raise SystemExit(
                 f"PVE トークンの権限が足りません: {sorted(missing)}。"
@@ -186,6 +207,8 @@ def _warn_excess_privileges(db, matrix, pve):
             f"注意: PVE トークンに、現在の最高モード {highest} では不要な権限があります: {sorted(excess)}。"
             f"token-privileges {highest} の内容に絞ってください"
         )
+    if held and highest <= matrix.vm_acl_max_mode:
+        print(f"注意: PVE トークンの ACL が / にあります。最高モード {highest} なら VM ごとの ACL に絞れます")
 
 
 def _apply(args, db, matrix, pve):
@@ -267,6 +290,7 @@ def _apply(args, db, matrix, pve):
             if db.range_overlaps(args.tenant, args.vmid, args.vmid):
                 raise SystemExit(f"他のテナントの VM ID の範囲にあります: {args.vmid}")
             identity, memory_mb, disk_gb = _assign_values(args.vmid, pve)
+            _check_vm_privileges(args.vmid, args.tenant, db, matrix, pve)
             db.assign_vm(args.vmid, tenant_id, identity, memory_mb, disk_gb)
             return f"vm:{args.vmid}", args.tenant, "ok"
         case "vm-unassign":
@@ -383,6 +407,9 @@ class PveAccess:
 
     def privileges(self):
         return self._call(lambda client, _settings: client.token_privileges())
+
+    def vm_privileges(self, vmid):
+        return self._call(lambda client, _settings: client.vm_token_privileges(vmid))
 
     def ha_privileges(self):
         settings = Settings.from_env()

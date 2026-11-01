@@ -37,11 +37,17 @@ roles:
       - vm.affinity.read
       - vm.affinity.write
 
-# PVE トークン。ACL は "/" の1か所のみ。有効なステップの権限だけを付与する。
+# PVE トークン。ACL は "/" の1か所。portal-vm は、モードが vm_acl_max_mode 以下なら VM ごとの ACL でもよい。有効なステップの権限だけを付与する。
 pve_tokens:
   portal-vm:
     privsep: true
     acl_path: /
+    # モード 1 以下の API は VM ごとの ACL で動く（PVE 9.2.25 で確認）。漏えいしても、ACL のない VM には届かない。
+    vm_acl_path: /vms/{vmid}
+    vm_acl_propagate: false
+    vm_acl_max_mode: 1
+    # 漏えいしたときの影響を期間で限る。期限の判定は PVE が行う。
+    expire_required: true
     privileges_by_step:
       0: [VM.Audit, VM.Console, VM.PowerMgmt]
       1: [VM.Audit, VM.Console, VM.PowerMgmt]
@@ -74,13 +80,14 @@ pve_tokens:
 # ポータルが内部で使う API。利用者へは何も返さない。
 portal_internal:
   token.permissions:
-    requirements: [REQ-009]
+    requirements: [REQ-009, REQ-015]
     token: portal-vm
     api:
       - {method: GET, path: "/access/permissions", params: {path: /}}
+      - {method: GET, path: "/access/permissions", params: {path: "/vms/{vmid}"}}
     pve_privileges: []
     evidence: contract-test
-    note: トークン自身の権限を読み、モードに必要な権限があるかを確認する。
+    note: トークン自身の権限を読み、モードに必要な権限があるかを確認する。VM のパスの結果は継承を含む。
   task.status:
     requirements: [REQ-201, REQ-209, REQ-301, REQ-302]
     token: portal-vm

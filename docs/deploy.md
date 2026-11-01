@@ -6,15 +6,37 @@
 
 `.env.example` を `.env` にコピーし、PVE の接続先と SSH 鍵を設定します。
 
-PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のとおりで、提供する最高モードに合わせます。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。
+PVE に専用の利用者とトークンを作ります。権限は[権限マトリクス](permission-matrix.yaml)のとおりで、提供する最高モードに合わせます。トークンの値は `.env` の `PVE_TOKEN_SECRET` にだけ保存します。**トークンには有効期限を設定します。** 値は Unix 時間です。
+
+最高モードが 1 以下なら、ACL は VM ごとに設定します。漏えいしても、ACL のない VM には届きません。VM を増やしたら、`vm-assign` の前に同じ設定をします。VM を作り直しても、VM ID が同じなら ACL は残ります。
 
 ```sh
+EXPIRE=$(date -d 'YYYY-MM-DD' +%s)
 pveum role add VmPortal --privs "VM.Audit,VM.Console,VM.PowerMgmt"
-pveum user add vm-portal@pve
+pveum user add vm-portal@pve --expire "$EXPIRE"
+pveum user token add vm-portal@pve portal-vm --privsep 1 --expire "$EXPIRE"
+# VM ごとに実行する
+pveum acl modify /vms/VMのID --users vm-portal@pve --roles VmPortal --propagate 0
+pveum acl modify /vms/VMのID --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propagate 0
+```
+
+モード 2 以上を提供する場合は、VM の作成に必要なので、ACL を `/` に設定します。
+
+```sh
 pveum acl modify / --users vm-portal@pve --roles VmPortal --propagate 1
-pveum user token add vm-portal@pve portal-vm --privsep 1 --expire 0
 pveum acl modify / --tokens 'vm-portal@pve!portal-vm' --roles VmPortal --propagate 1
 ```
+
+### トークンの期限
+
+期限が切れると PVE が接続を拒否し（401）、ポータルは PVE の操作がすべて失敗します。起動もできません。ポータルからは期限を読めないので、期限の前に次の手順で更新します。
+
+```sh
+pveum user modify vm-portal@pve --expire "$EXPIRE"
+pveum user token modify vm-portal@pve portal-vm --expire "$EXPIRE"
+```
+
+利用者の期限が切れてもトークンは使えなくなるので、両方を更新します。
 
 モード 2 以上を提供する場合は、`.env` に `PORTAL_VM_NODES` と `PORTAL_VM_STORAGE` も設定します。
 
@@ -74,7 +96,7 @@ sudo vm-portal-admin tenant-mode 1 --all
 sudo vm-portal-admin tenant-list
 ```
 
-モードを上げるときに PVE トークンの権限が足りなければ、変更を拒否します。必要な権限を確認して、PVE のロールへ設定してから実行し直します。
+モードを上げるときに PVE トークンの権限が足りなければ、変更を拒否します。必要な権限を確認して、PVE のロールへ設定してから実行し直します。モード 1 以下は、`/` に権限がなければ対象のテナントの VM をそれぞれ確かめます。ACL のない VM があれば拒否します。
 
 ```sh
 sudo vm-portal-admin token-privileges 2
