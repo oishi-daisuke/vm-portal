@@ -428,6 +428,8 @@ def test_disconnect_during_logout_is_not_retried(page, origin, desktop):
     answers = Answers(page)
     logout = HeldLogout(page)
     click_logout(page)
+    # 要求の間は重ねて押せない
+    expect(page.get_by_role("button", name="ログアウト")).to_be_disabled()
     sockets.drop()
     page.wait_for_timeout(5_000)
     assert answers.urls == []
@@ -490,6 +492,7 @@ def test_failed_logout_says_so_and_stays(page, origin, desktop, status, abort):
     expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
     expect(page.locator("#cad")).to_be_enabled()
     expect(page.locator("#reconnect")).to_be_hidden()
+    expect(page.get_by_role("button", name="ログアウト")).to_be_enabled()
 
 
 def test_logout_answered_with_401_goes_to_login(page, origin, desktop):

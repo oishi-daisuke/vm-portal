@@ -159,6 +159,7 @@ $("logout").addEventListener("click", async () => {
   leaving = true;
   attempt++;
   clearTimeout(timer);
+  $("logout").disabled = true;
   let response = null;
   try {
     response = await post("/api/logout");
@@ -171,6 +172,7 @@ $("logout").addEventListener("click", async () => {
     return;
   }
   leaving = false;
+  $("logout").disabled = false;
   if (!socketOpen && !finished) {
     retry(RECONNECTING, FAILED);
   }
