@@ -116,7 +116,7 @@ portal_internal:
 capabilities:
   desktop.console:
     step: 0
-    requirements: [REQ-011, REQ-012, REQ-013, REQ-014]
+    requirements: [REQ-011, REQ-012, REQ-013, REQ-014, REQ-017]
     token: portal-vm
     api:
       - {method: GET, path: "/cluster/resources", params: {type: vm}}
@@ -127,7 +127,7 @@ capabilities:
       - {method: GET, path: "/nodes/{node}/qemu/{vmid}/vncwebsocket"}
     pve_privileges: [VM.Audit, VM.Console, VM.PowerMgmt]
     evidence: contract-test
-    user_input: []
+    user_input: [start]
     expose: [ポータルの WebSocket, 起動中であること]
     hide: [vmid, name, status, uptime, node, vncticket, port]
     note: 利用者は VM を指定できない。ログイン中のアカウントに紐付いた VM だけに接続し、停止中ならポータルが起動する。電源の停止、再起動、リセットの経路はない。

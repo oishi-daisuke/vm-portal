@@ -29,6 +29,7 @@
 | [hosler/inveterate](https://github.com/hosler/inveterate) | AGPL-3.0 | 設計のみ | ホスティング向けプロビジョニング API の形 |
 | [proxmox/proxmox-datacenter-manager](https://github.com/proxmox/proxmox-datacenter-manager) | AGPL-3.0 | 設計のみ | 公式の管理ツールの権限の扱い |
 | [ConvoyPanel/panel](https://github.com/ConvoyPanel/panel) | 独自 EULA | 設計のみ | ホスティング事業者向けの機能範囲 |
+| [novnc/noVNC](https://github.com/novnc/noVNC)（`app/ui.js`、2026-11-02 確認） | MPL-2.0 | 設計のみ | 自動再接続は既定で無効。一定の間隔で回数の上限なく再試行し、利用者が切断したときだけ止める |
 
 ## 実装に反映すること
 
@@ -43,6 +44,7 @@
 | スナップショット | メモリの保存は、テナントの上限の外で容量を消費するため採用しない | pve-panel と pvmss は任意で保存できる |
 | 管理画面 | 利用者用と管理者用でセッションを分ける | pve-panel |
 | プロキシの配下の接続元 | 独自に解析せず、依存している uvicorn の機能を使う。信頼する範囲は既定の値に任せず、必ず指定する | uvicorn の `ProxyHeadersMiddleware` |
+| 自動再接続 | 利用者のログアウトでは止める点は同じ。間隔を広げ、期間に上限を設ける。接続権の発行が監査ログに残るので、無制限に再試行しない。VM を起動しない経路を分ける | noVNC の `app/ui.js`（コードは写していない） |
 
 **相違点:** 調査した MIT の例はプールの ACL を併用しています。このプロジェクトは PVE 側の分離を当面使わないため、ポータルの認可により強く依存します（[脅威モデル](architecture.md#脅威モデル)）。
 

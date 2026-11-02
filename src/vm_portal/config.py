@@ -10,6 +10,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MIN_PROXY_PREFIX = {4: 16, 6: 48}
 IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 API_URL = re.compile(r"https://(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?/?")
+LIMIT_HOURS = re.compile(r"[1-9]|1[0-9]|2[0-4]")
+DEFAULT_LIMIT_HOURS = 12
 
 
 class ConfigError(Exception):
@@ -102,6 +104,16 @@ def parse_trusted_proxies(value):
     )
 
 
+def _limit_hours(env, name):
+    # 値はシェルで読む portal.env にも入る
+    value = env.get(name, "").strip()
+    if not value:
+        return DEFAULT_LIMIT_HOURS
+    if not LIMIT_HOURS.fullmatch(value):
+        raise ConfigError(f"{name} は 1 から 24 の整数で指定してください")
+    return int(value)
+
+
 @dataclass(frozen=True)
 class Settings:
     pve_api_urls: tuple[str, ...]
@@ -111,9 +123,9 @@ class Settings:
     origin: str
     db_path: str
     matrix_file: str = str(REPO_ROOT / "docs" / "permission-matrix.yaml")
-    session_hours: int = 8
+    session_hours: int = DEFAULT_LIMIT_HOURS
     console_token_seconds: int = 30
-    console_max_seconds: int = 4 * 3600
+    console_max_seconds: int = DEFAULT_LIMIT_HOURS * 3600
     console_recheck_seconds: float = 5
     console_max_connections: int = 3
     vm_nodes: tuple[str, ...] = ()
@@ -138,6 +150,8 @@ class Settings:
             origin=_origin(_required(env, "PORTAL_ORIGIN")),
             db_path=_required(env, "PORTAL_DB"),
             matrix_file=env.get("PORTAL_MATRIX_FILE") or cls.matrix_file,
+            session_hours=_limit_hours(env, "PORTAL_SESSION_HOURS"),
+            console_max_seconds=_limit_hours(env, "PORTAL_CONSOLE_HOURS") * 3600,
             vm_nodes=tuple(node.strip() for node in env.get("PORTAL_VM_NODES", "").split(",") if node.strip()),
             vm_storage=env.get("PORTAL_VM_STORAGE", "").strip(),
             backup_storage=env.get("PORTAL_BACKUP_STORAGE", "").strip() or env.get("PORTAL_VM_STORAGE", "").strip(),

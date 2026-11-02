@@ -24,6 +24,7 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-014 | desktop.console | src/vm_portal/app.py, static/desktop.js | test_desktop | n/a | test_desktop_e2e | test_desktop | test_desktop | 合格 |
 | REQ-015 | pve_tokens.portal-vm, portal_internal: token.permissions | src/vm_portal/matrix.py, pve.py, admin.py, app.py, db.py | test_token_scope | test_token_scope_contract | - | test_token_scope | n/a | 合格 |
 | REQ-016 | architecture.md: PVE API の接続先, deploy.md | src/vm_portal/config.py, pve.py, app.py, scripts/deploy.sh | test_api_endpoints | test_api_endpoints_contract | - | test_api_endpoints | test_api_endpoints | 合格 |
+| REQ-017 | desktop.console, architecture.md: デスクトップの再接続と時間の上限, deploy.md | src/vm_portal/config.py, app.py, static/desktop.js, scripts/deploy.sh | test_desktop_reconnect | n/a | test_desktop_reconnect_e2e | test_desktop_reconnect | test_desktop_reconnect | 合格 |
 | REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-103 | vm.console | src/vm_portal/console.py, app.py, static/console.js | test_console | test_console_contract | test_portal_e2e | test_console_security | test_console_security | 合格 |

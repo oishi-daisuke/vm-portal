@@ -156,7 +156,9 @@ sudo vm-portal-admin desktop-bind 利用者名 VMのID
 
 - 接続できるのは VM の画面（VGA コンソール）です。音声は扱いません。
 - 利用者が OS をシャットダウンしても、次にログインすると起動します。強制停止とリセットの手段はありません。OS が固まったときは管理者が対応します。`Ctrl+Alt+Del` は OS へ届くため、OS の設定によっては再起動できます。
-- **管理者が PVE で止めた VM も、利用者のログインで起動します。** 保守などで止め続けるときは、先に `desktop-unbind` します。
+- **管理者が PVE で止めた VM も、利用者のログインで起動します。** 開いたままの画面は自動では起動しませんが、ページの再読み込みと「再接続」のボタンで起動します。保守などで止め続けるときは、先に `desktop-unbind` します。
+- 切断されると、画面は 5 分まで自動で接続し直します。5 分を過ぎたら「再接続」を押します。動作は[設計](architecture.md#デスクトップの再接続と時間の上限)に書きました。
+- セッションとコンソールの上限は、`.env` の `PORTAL_SESSION_HOURS` と `PORTAL_CONSOLE_HOURS` で変えられます。1 から 24 の整数で、空なら 12 時間です。どちらの上限も全モードに効きます。セッションを長くすると、盗まれた Cookie を使える時間も延びます。
 - 紐付けを解除するには `desktop-unbind` を使います。接続中の画面は 5 秒以内に切れます。別の利用者へ紐付け直すときは、5 秒以上あけてください。VM はログインしたままの画面なので、必要なら OS 側でロックしてください。
 - Ubuntu のサーバー用イメージにデスクトップを入れた場合は、`systemd-networkd-wait-online.service` を無効にします。有効なままだと、デスクトップの表示が約 2 分遅れます。
 
@@ -214,7 +216,7 @@ PORTAL_DEPLOY_ENV=設定ファイルのパス bash scripts/deploy.sh
 
 - **`X-Forwarded-For` を必ず上書きするか追記する。** nginx は指定がなければ利用者のヘッダーをそのまま転送します。その場合は誰でも接続元を偽れ、ロックと制限を回避でき、監査ログの送信元も誤ります。
 - `Origin` を変更しない。
-- WebSocket を中継する。接続を切るまでの時間は、コンソールの上限（4 時間）より長くする。
+- WebSocket を中継する。接続を切るまでの時間は、コンソールの上限（既定 12 時間）より長くする。短いと、その時間ごとに画面が切れて接続し直します。
 - 利用者ごとの回数と同時接続数を制限する。ポータルからは、プロキシの先の接続数を制限できません。
 - 8443 番への経路をプロキシの範囲に限る。ポータルの規則に加えた多層の防御です。
 
@@ -235,8 +237,8 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_read_timeout 5h;
-        proxy_send_timeout 5h;
+        proxy_read_timeout 13h;
+        proxy_send_timeout 13h;
     }
 }
 ```
