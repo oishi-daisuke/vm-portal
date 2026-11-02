@@ -103,7 +103,7 @@ def test_settings_require_https_origin_and_hide_secret():
         "PVE_CA_FILE": "ca.pem", "PORTAL_ORIGIN": "https://portal:8443", "PORTAL_DB": "x.sqlite3",
     }
     settings = Settings.from_env(env)
-    assert settings.pve_api_url == "https://pve:8006"
+    assert settings.pve_api_urls == ("https://pve:8006",)
     assert "hidden-value" not in repr(settings)
     with pytest.raises(ConfigError):
         Settings.from_env({**env, "PORTAL_ORIGIN": "http://portal"})

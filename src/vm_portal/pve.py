@@ -1,6 +1,7 @@
 """PVE API のクライアント。呼び出す API は権限マトリクスにあるものに限る。"""
 import hashlib
 import json
+import logging
 import math
 import re
 import ssl
@@ -10,8 +11,15 @@ import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
+logger = logging.getLogger("vm_portal")
+
 POWER_ACTIONS = ("start", "shutdown", "reboot", "stop", "reset")
 MAX_WEBSOCKET_MESSAGE = 16 * 1024 * 1024
+REQUEST_SECONDS = 15
+# 切り替え先があるときは、止まったノードで待ち続けないよう短くする
+SWITCH_CONNECT_SECONDS = 5
+# 接続できなかった依頼は PVE に届いていない。TLS の検証の失敗も含み、トークンは送っていない
+NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout)
 # 基盤用の VM に付けるタグ。テナントへ渡さない
 INFRA_TAG = "vm-portal-infra"
 RESOURCE_AFFINITY = "resource-affinity"
@@ -116,25 +124,69 @@ def supports(version, minimum):
 class PveHttp:
     """PVE API への接続。呼べる API は派生クラスのメソッドに限る。"""
 
-    def __init__(self, base_url, token_id, token_secret, ca_file=None, transport=None):
-        self.base_url = base_url.rstrip("/")
+    def __init__(self, base_urls, token_id, token_secret, ca_file=None, transport=None):
+        urls = (base_urls,) if isinstance(base_urls, str) else base_urls
+        self._urls = tuple(url.rstrip("/") for url in urls)
+        self._active = tuple(range(len(self._urls)))
+        self._current = 0
         self._auth = f"PVEAPIToken={token_id}={token_secret}"
         self.ssl_context = ssl.create_default_context(cafile=ca_file) if ca_file else None
         self._http = httpx.AsyncClient(
-            base_url=f"{self.base_url}/api2/json",
             headers={"Authorization": self._auth},
-            timeout=15,
+            timeout=httpx.Timeout(REQUEST_SECONDS, connect=SWITCH_CONNECT_SECONDS if len(self._urls) > 1 else REQUEST_SECONDS),
             follow_redirects=False,
             verify=self.ssl_context or True,
             transport=transport,
         )
 
+    @property
+    def base_url(self):
+        return self._urls[self._current]
+
     async def aclose(self):
         await self._http.aclose()
 
+    def keep_endpoints(self, indexes):
+        """切り替え先を絞る。バージョンを確かめていない接続先へ依頼を送らないため。"""
+        self._active = tuple(indexes)
+        self._current = self._active[0]
+
+    @staticmethod
+    def _may_resend(method, error):
+        """別のノードへ送り直してよいか。変更の依頼は、届いていないと確定できるときだけ送り直す。"""
+        if isinstance(error.__cause__, NOT_DELIVERED):
+            return True
+        return method == "GET" and not error.definitive
+
     async def _request(self, method, path, **kwargs):
+        """接続先を順に試す。切り替えた接続先を使い続ける。"""
+        first = self._current
+        position = self._active.index(first)
+        for index in self._active[position:] + self._active[:position]:
+            try:
+                data = await self._request_at(index, method, path, **kwargs)
+            except PveError as error:
+                failure = error
+                if not self._may_resend(method, error):
+                    raise
+                continue
+            # 切り替えの前に送った依頼が後から成功しても、位置を戻さない
+            if index != first and self._current == first:
+                self._current = index
+                logger.warning("PVE_API_URL の %d 番目へ切り替えました", index + 1)
+            return data
+        raise failure
+
+    async def _read_everywhere(self, path, **kwargs):
+        """全接続先の応答を返す。孤立したノードはクラスタの古い内容を返すので、ないと判断するときに使う。
+        起動時に接続先を絞っていれば、残りのノードが孤立している場合と区別できないので PveError にする。"""
+        if len(self._active) < len(self._urls):
+            raise PveError("起動時に確かめられなかった接続先があります")
+        return [await self._request_at(index, "GET", path, **kwargs) for index in self._active]
+
+    async def _request_at(self, index, method, path, **kwargs):
         try:
-            response = await self._http.request(method, path, **kwargs)
+            response = await self._http.request(method, f"{self._urls[index]}/api2/json{path}", **kwargs)
         except httpx.HTTPError as error:
             raise PveError(f"{method} {path}: {type(error).__name__}") from error
         if response.status_code >= 400:
@@ -172,6 +224,11 @@ class PveHaClient(PveHttp):
     async def affinity_rule_ids(self):
         return {rule["rule"] for rule in await self.affinity_rules()}
 
+    async def rule_ids_on_every_endpoint(self):
+        """どれかの接続先にあるルールの ID を返す。届かない接続先があれば PveError になる。"""
+        replies = await self._read_everywhere("/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
+        return {rule["rule"] for rules in replies for rule in rules if rule.get("type") == RESOURCE_AFFINITY}
+
     @staticmethod
     def _rule_body(affinity, vmids):
         return {"type": RESOURCE_AFFINITY, "affinity": affinity, "resources": ",".join(f"vm:{vmid}" for vmid in vmids)}
@@ -190,6 +247,16 @@ class PveClient(PveHttp):
     async def version(self):
         return (await self._request("GET", "/version"))["version"]
 
+    async def endpoint_versions(self):
+        """接続先ごとのバージョンを返す。使えない接続先は None にする。使用中の接続先は変えない。"""
+        versions = []
+        for index in range(len(self._urls)):
+            try:
+                versions.append((await self._request_at(index, "GET", "/version"))["version"])
+            except (PveError, KeyError, TypeError):
+                versions.append(None)
+        return versions
+
     async def list_vms(self):
         """QEMU の VM だけを返す。LXC とテンプレートは扱わない。"""
         resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
@@ -202,6 +269,11 @@ class PveClient(PveHttp):
         """種類を問わず、クラスタで使われている VM ID を返す。"""
         resources = await self._request("GET", "/cluster/resources", params={"type": "vm"})
         return {resource.get("vmid") for resource in resources}
+
+    async def vmids_on_every_endpoint(self):
+        """どれかの接続先にある VM ID を返す。届かない接続先があれば PveError になる。"""
+        replies = await self._read_everywhere("/cluster/resources", params={"type": "vm"})
+        return {resource.get("vmid") for resources in replies for resource in resources}
 
     async def _held_at(self, path):
         """トークン自身がパスに持つ権限を {名前: 下位へ継承されるか} で返す。想定外の応答は権限なしとする。"""

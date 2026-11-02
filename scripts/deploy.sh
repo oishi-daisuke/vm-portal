@@ -8,6 +8,15 @@ cd "$(dirname "$0")/.."
 ENV_FILE=${PORTAL_DEPLOY_ENV:-.env}
 value() { grep -m1 "^$1=" "$ENV_FILE" | cut -d= -f2- | tr -d '\r'; }
 
+# portal.env は vm-portal-admin がシェルで読むので、空白を残さず、ポータルの検証の前に記号を落とす。
+# ここで見るのは形だけで、ポートの範囲やアドレスの正しさは config.py の API_URL が見る
+API_URLS=$(value PVE_API_URL | tr -d '[:space:]')
+API_URL='https://([A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?'
+if ! grep -Eq "^$API_URL(,$API_URL)*\$" <<<"$API_URLS"; then
+  echo "PVE_API_URL の形式が正しくありません" >&2
+  exit 1
+fi
+
 if [ -n "$(git status --porcelain)" ]; then
   echo "コミットしていない変更があります" >&2
   exit 1
@@ -44,7 +53,7 @@ REMOTE
   | "${SSH[@]}" "$TARGET" sudo install -m 644 /dev/stdin /etc/vm-portal/pve-root-ca.pem
 
 {
-  echo "PVE_API_URL=$(value PVE_API_URL)"
+  echo "PVE_API_URL=$API_URLS"
   echo "PVE_TOKEN_ID=$(value PVE_TOKEN_ID)"
   echo "PVE_TOKEN_SECRET=$(value PVE_TOKEN_SECRET)"
   echo "PVE_CA_FILE=/etc/vm-portal/pve-root-ca.pem"

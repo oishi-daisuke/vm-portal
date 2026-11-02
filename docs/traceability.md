@@ -13,7 +13,7 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-003 | architecture.md: 脅威モデル | src/vm_portal/db.py, admin.py | test_foundation | n/a | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-004 | architecture.md: 脅威モデル | src/vm_portal/db.py | test_foundation, test_authorization | n/a | test_portal_e2e | n/a | test_leaks | 合格 |
 | REQ-005 | permission-matrix: 全体 | src/vm_portal/app.py | test_foundation | n/a | n/a | test_authorization | n/a | 合格 |
-| REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation | test_pve_contract | n/a | n/a | n/a | 合格 |
+| REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation, test_api_endpoints | test_pve_contract | n/a | n/a | n/a | 合格 |
 | REQ-007 | dependencies.md | scripts/check_dependencies.py, ci.yml | CI | n/a | n/a | n/a | n/a | 合格 |
 | REQ-008 | references.md | references.md | n/a | n/a | n/a | n/a | n/a | 合格 |
 | REQ-009 | permission-matrix: status, requirements.md: モード | src/vm_portal/matrix.py, admin.py, app.py | test_modes | test_step2_contract | test_step2_e2e | test_modes | n/a | 合格 |
@@ -23,6 +23,7 @@ V 字モデルの左側（要件、設計）と右側（テスト）の対応で
 | REQ-013 | desktop.console | src/vm_portal/app.py | test_desktop | test_desktop_e2e | test_desktop_e2e | test_desktop | n/a | 合格 |
 | REQ-014 | desktop.console | src/vm_portal/app.py, static/desktop.js | test_desktop | n/a | test_desktop_e2e | test_desktop | test_desktop | 合格 |
 | REQ-015 | pve_tokens.portal-vm, portal_internal: token.permissions | src/vm_portal/matrix.py, pve.py, admin.py, app.py, db.py | test_token_scope | test_token_scope_contract | - | test_token_scope | n/a | 合格 |
+| REQ-016 | architecture.md: PVE API の接続先, deploy.md | src/vm_portal/config.py, pve.py, app.py, scripts/deploy.sh | test_api_endpoints | test_api_endpoints_contract | - | test_api_endpoints | test_api_endpoints | 合格 |
 | REQ-101 | vm.list, vm.status | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-102 | vm.power | src/vm_portal/app.py, pve.py, static/ | test_authorization | test_pve_contract | test_portal_e2e | test_authorization | test_leaks | 合格 |
 | REQ-103 | vm.console | src/vm_portal/console.py, app.py, static/console.js | test_console | test_console_contract | test_portal_e2e | test_console_security | test_console_security | 合格 |

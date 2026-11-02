@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIN_PROXY_PREFIX = {4: 16, 6: 48}
 IPV4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
+API_URL = re.compile(r"https://(?P<host>[A-Za-z0-9][A-Za-z0-9._-]*|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?/?")
 
 
 class ConfigError(Exception):
@@ -45,10 +46,31 @@ def _origin(value):
     return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
 
-def _https_url(value):
-    if urlsplit(value).scheme != "https":
-        raise ConfigError("PVE_API_URL は https:// で指定してください")
+def _api_url(value):
+    # 値はトークンの送り先で、シェルで読む portal.env にも入る。文字列全体を許可リストで見る
+    match = API_URL.fullmatch(value)
+    try:
+        if not match:
+            raise ValueError(value)
+        if match["host"].startswith("["):
+            ipaddress.IPv6Address(match["host"][1:-1])
+        elif re.fullmatch(r"[0-9.]+", match["host"]):
+            ipaddress.IPv4Address(match["host"])
+        if match["port"] and not 0 < int(match["port"]) <= 65535:
+            raise ValueError(value)
+    except ValueError:
+        raise ConfigError(
+            "PVE_API_URL は https://ホスト[:ポート] を空白なしのカンマで区切って指定してください"
+        ) from None
     return value.rstrip("/")
+
+
+def parse_api_urls(value):
+    """PVE API の接続先を読む。どの接続先にもトークンを送るので、同じクラスタのノードだけを書く。"""
+    urls = tuple(dict.fromkeys(_api_url(item) for item in value.strip().split(",") if item))
+    if not urls:
+        raise ConfigError("環境変数 PVE_API_URL がありません")
+    return urls
 
 
 def _trusted_network(item):
@@ -82,7 +104,7 @@ def parse_trusted_proxies(value):
 
 @dataclass(frozen=True)
 class Settings:
-    pve_api_url: str
+    pve_api_urls: tuple[str, ...]
     pve_token_id: str
     pve_token_secret: str = field(repr=False)
     pve_ca_file: str
@@ -109,7 +131,7 @@ class Settings:
     def from_env(cls, env=None):
         env = os.environ if env is None else env
         return cls(
-            pve_api_url=_https_url(_required(env, "PVE_API_URL")),
+            pve_api_urls=parse_api_urls(_required(env, "PVE_API_URL")),
             pve_token_id=_required(env, "PVE_TOKEN_ID"),
             pve_token_secret=_required(env, "PVE_TOKEN_SECRET"),
             pve_ca_file=_required(env, "PVE_CA_FILE"),

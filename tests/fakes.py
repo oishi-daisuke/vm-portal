@@ -427,7 +427,7 @@ class FakePve:
 
 def settings_for(tmp_path):
     return Settings(
-        pve_api_url="https://pve.example.invalid:8006",
+        pve_api_urls=("https://pve.example.invalid:8006",),
         pve_token_id="svc@pve!portal-vm",
         pve_token_secret=TOKEN_SECRET,
         pve_ca_file="unused",

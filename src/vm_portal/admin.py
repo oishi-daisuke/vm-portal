@@ -406,7 +406,7 @@ class PveAccess:
 
         async def call():
             client = PveClient(
-                settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
+                settings.pve_api_urls, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
             )
             try:
                 return await make_call(client, settings)
@@ -434,7 +434,7 @@ class PveAccess:
 
         async def call():
             client = PveHaClient(
-                settings.pve_api_url, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
+                settings.pve_api_urls, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
             )
             try:
                 return await client.privileges()

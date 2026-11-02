@@ -405,8 +405,8 @@ async def _finish_delete(state, row, actor_name):
             else:
                 # VM.Audit がなければ一覧に出ないので、見えないだけの VM を削除済みと誤認する
                 visible = "VM.Audit" in await state.pve.vm_token_privileges(vmid)
-                # 一度の欠落では判断しない
-                absent = absent + 1 if visible and vmid not in await state.pve.all_vmids() else 0
+                # 一度の欠落では判断しない。全接続先に聞けないときは PveError になり、判断を待つ
+                absent = absent + 1 if visible and vmid not in await state.pve.vmids_on_every_endpoint() else 0
                 if absent >= ABSENT_CHECKS:
                     await protection.forget_vm_rules(state, vmid, row["tenant"], actor_name)
                     audit("ok" if state.db.release(vmid, reservation) else "abandoned")
@@ -698,8 +698,10 @@ async def _start_desktop(state, vmid, status, audit):
     state.desktop_starts[vmid] = now
     try:
         await state.pve.power(vmid, "start")
-    except PveError:
-        state.desktop_starts.pop(vmid, None)
+    except PveError as error:
+        # 届いた可能性があれば、切り替え先へ重ねて送らないよう、待ち時間を残す
+        if error.definitive:
+            state.desktop_starts.pop(vmid, None)
         audit("desktop.start", "failed")
         raise
     audit("desktop.start", "accepted")
@@ -898,23 +900,38 @@ def _security_headers(response, settings):
     response.headers["Strict-Transport-Security"] = "max-age=31536000"
 
 
+async def _check_endpoints(client, ha_client, minimum):
+    """切り替え先も含めて確かめる。止まっているノードがあっても、残りのノードで起動する。
+    確かめられなかった接続先は、次の起動まで使わない。"""
+    versions = await client.endpoint_versions()
+    usable = [index for index, version in enumerate(versions) if version is not None]
+    if not usable:
+        raise PveError("PVE_API_URL のどの接続先も使えません")
+    for position, version in enumerate(versions, 1):
+        if version is None:
+            logger.warning("PVE_API_URL の %d 番目を使えません。サービスを再起動するまで切り替え先にしません", position)
+        elif not supports(version, minimum):
+            raise RuntimeError(f"PVE {minimum} 以降が必要です（PVE_API_URL の {position} 番目: {version}）")
+    client.keep_endpoints(usable)
+    if ha_client is not None:
+        ha_client.keep_endpoints(usable)
+
+
 def create_app(settings=None, pve=None, db=None, pve_ha=None):
     settings = settings or Settings.from_env()
     matrix = load_matrix(settings.matrix_file)
     client = pve or PveClient(
-        settings.pve_api_url, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
+        settings.pve_api_urls, settings.pve_token_id, settings.pve_token_secret, settings.pve_ca_file,
     )
     ha_client = pve_ha
     if ha_client is None and settings.pve_ha_token_secret:
         ha_client = PveHaClient(
-            settings.pve_api_url, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
+            settings.pve_api_urls, settings.pve_ha_token_id, settings.pve_ha_token_secret, settings.pve_ca_file,
         )
 
     @asynccontextmanager
     async def lifespan(app):
-        version = await client.version()
-        if not supports(version, matrix.pve_minimum):
-            raise RuntimeError(f"PVE {matrix.pve_minimum} 以降が必要です（接続先: {version}）")
+        await _check_endpoints(client, ha_client, matrix.pve_minimum)
         await _check_token(app.state)
         _resume_unfinished(app.state)
         yield
