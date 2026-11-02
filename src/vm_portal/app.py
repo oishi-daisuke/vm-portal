@@ -657,8 +657,11 @@ def _console_allowed(state, actor, vmid):
 
 
 @routes.secured("POST", "/api/desktop/console", "desktop.console", status_code=201)
-async def desktop_console(request: Request, response: Response):
-    """アカウントに紐付いた VM へ接続する。利用者は VM を指定できない。"""
+async def desktop_console(request: Request, response: Response, start: bool = True):
+    """アカウントに紐付いた VM へ接続する。利用者は VM を指定できない。
+
+    自動の再接続は start=false で呼ぶ。止められた VM を、開いたままのタブが起動しないようにする。
+    """
     actor = request.state.actor
     state = request.app.state
     vmid = state.db.desktop_vmid(actor.user.id)
@@ -676,6 +679,8 @@ async def desktop_console(request: Request, response: Response):
         await _verify_identity(state, actor.user.tenant_id, vmid)
         status = await state.pve.vm_status(vmid)
         if status.get("status") != "running":
+            if not start:
+                raise ApiError(409, "not_running")
             await _start_desktop(state, vmid, status.get("status"), audit)
             response.status_code = 202
             return {"state": "starting"}

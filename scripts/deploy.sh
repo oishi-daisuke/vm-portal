@@ -17,6 +17,19 @@ if ! grep -Eq "^$API_URL(,$API_URL)*\$" <<<"$API_URLS"; then
   exit 1
 fi
 
+# 時間の上限。空なら既定の値になる
+limit_hours() {
+  local hours
+  hours=$(value "$1" | tr -d '[:space:]' || true)
+  if ! [[ $hours =~ ^([1-9]|1[0-9]|2[0-4])?$ ]]; then
+    echo "$1 は 1 から 24 の整数で指定してください" >&2
+    exit 1
+  fi
+  printf '%s' "$hours"
+}
+SESSION_HOURS=$(limit_hours PORTAL_SESSION_HOURS)
+CONSOLE_HOURS=$(limit_hours PORTAL_CONSOLE_HOURS)
+
 if [ -n "$(git status --porcelain)" ]; then
   echo "コミットしていない変更があります" >&2
   exit 1
@@ -65,6 +78,8 @@ REMOTE
   echo "PORTAL_ORIGIN=$ORIGIN"
   # portal.env は vm-portal-admin がシェルで読むので、空白を残さない
   echo "PORTAL_TRUSTED_PROXIES=$(value PORTAL_TRUSTED_PROXIES | tr -d '[:space:]')"
+  echo "PORTAL_SESSION_HOURS=$SESSION_HOURS"
+  echo "PORTAL_CONSOLE_HOURS=$CONSOLE_HOURS"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
   echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"
