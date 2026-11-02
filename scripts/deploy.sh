@@ -20,7 +20,7 @@ fi
 # 時間の上限。空なら既定の値になる
 limit_hours() {
   local hours
-  hours=$(value "$1" | tr -d '[:space:]' || true)
+  hours=$(value "$1" || true)
   if ! [[ $hours =~ ^([1-9]|1[0-9]|2[0-4])?$ ]]; then
     echo "$1 は 1 から 24 の整数で指定してください" >&2
     exit 1

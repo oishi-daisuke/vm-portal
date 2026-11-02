@@ -3,9 +3,12 @@ import os
 import re
 import shutil
 import subprocess
+import time
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from tests.conftest import PASSWORD
 from tests.fakes import ORIGIN, settings_for
@@ -130,13 +133,20 @@ def test_bad_limit_refuses_to_start(name, value):
     assert value not in str(error.value)
 
 
-def test_session_limit_reaches_cookie_and_database(tmp_path, fake_pve, db):
-    settings = settings_for(tmp_path).__class__(**{**settings_for(tmp_path).__dict__, "session_hours": 3})
+def test_session_limit_reaches_cookie_and_database(tmp_path, fake_pve, db, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    settings = replace(settings_for(tmp_path), session_hours=3)
     app = create_app(settings, pve=fake_pve.client(), db=db, pve_ha=fake_pve.ha_client())
     with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
         response = client.post("/api/login", json={"username": "alice", "password": PASSWORD})
-    assert response.status_code == 200
-    assert "Max-Age=10800" in response.headers["set-cookie"]
+        assert response.status_code == 200
+        assert "Max-Age=10800" in response.headers["set-cookie"]
+        # 期限の直前まで有効で、期限で無効になる。操作しても延びない
+        monkeypatch.setattr(time, "time", lambda: now + 10799)
+        assert client.get("/api/me").status_code == 200
+        monkeypatch.setattr(time, "time", lambda: now + 10801)
+        assert client.get("/api/me").status_code == 401
 
 
 def test_console_limit_reaches_the_relay(tmp_path, fake_pve, desktop_db, monkeypatch):
@@ -147,7 +157,7 @@ def test_console_limit_reaches_the_relay(tmp_path, fake_pve, desktop_db, monkeyp
 
     monkeypatch.setattr(app_module, "relay", relay)
     fake_pve.vms[DESKTOP]["status"] = "running"
-    settings = settings_for(tmp_path).__class__(**{**settings_for(tmp_path).__dict__, "console_max_seconds": 7200})
+    settings = replace(settings_for(tmp_path), console_max_seconds=7200)
     app = create_app(settings, pve=fake_pve.client(), db=desktop_db, pve_ha=fake_pve.ha_client())
     with TestClient(app, base_url=ORIGIN, headers={"Origin": ORIGIN}) as client:
         assert client.post("/api/login", json={"username": "dana", "password": PASSWORD}).status_code == 200
@@ -158,7 +168,7 @@ def test_console_limit_reaches_the_relay(tmp_path, fake_pve, desktop_db, monkeyp
             socket.receive_bytes()
             socket.send_bytes(bytes([1]))
             socket.receive_bytes()
-            with pytest.raises(Exception):
+            with pytest.raises(WebSocketDisconnect):
                 socket.receive_bytes()
     assert seen == [7200]
 
@@ -166,7 +176,7 @@ def test_console_limit_reaches_the_relay(tmp_path, fake_pve, desktop_db, monkeyp
 # deploy.sh は portal.env を書く前に値を確かめる。portal.env はポータルの検証より先にシェルで読まれる
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash がありません")
 @pytest.mark.parametrize("name", LIMITS)
-@pytest.mark.parametrize("value", ["0", "25", "1.5", "$(id)", "`id`", "12;echo", "012"])
+@pytest.mark.parametrize("value", ["0", "25", "1.5", "$(id)", "`id`", "12;echo", "012", "1 2", "2 4"])
 def test_deploy_refuses_bad_limit_before_touching_anything(tmp_path, name, value):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(f"PVE_API_URL=https://a:8006\n{name}={value}\n", encoding="utf-8")
@@ -177,6 +187,29 @@ def test_deploy_refuses_bad_limit_before_touching_anything(tmp_path, name, value
     assert result.returncode == 1
     assert name in result.stderr
     assert "portal.env" not in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash がありません")
+@pytest.mark.parametrize("line,expected", [
+    ("PORTAL_SESSION_HOURS=1\n", "1"),
+    ("PORTAL_SESSION_HOURS=24\n", "24"),
+    ("PORTAL_SESSION_HOURS=9\r\n", "9"),
+    ("PORTAL_SESSION_HOURS=\n", ""),
+    ("OTHER=1\n", ""),
+])
+def test_deploy_reads_the_limit_as_written(tmp_path, line, expected):
+    # deploy.sh の関数をそのまま使う。全体を動かすと配備先へ接続する
+    env_file = tmp_path / "deploy.env"
+    env_file.write_bytes(line.encode("utf-8"))
+    script = (
+        "set -euo pipefail; source <(sed -n '/^value()/p; /^limit_hours()/,/^}/p' scripts/deploy.sh);"
+        f" ENV_FILE='{env_file.as_posix()}'; limit_hours PORTAL_SESSION_HOURS"
+    )
+    result = subprocess.run(
+        ["bash", "-c", script], cwd=REPO_ROOT, capture_output=True, encoding="utf-8", errors="replace",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == expected
 
 
 def test_deploy_writes_the_checked_limits():
