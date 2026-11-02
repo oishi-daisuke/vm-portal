@@ -364,6 +364,22 @@ def test_button_cancels_the_pending_retry(page, origin, desktop):
     assert len(answers.urls) == count + 1
 
 
+def test_stop_after_start_wait_shows_stopped(page, origin, desktop):
+    # 起動を待って接続した後に止められたら、起動中とは表示しない
+    sockets = Sockets(page)
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    answers.status = 202
+    page.goto(page.url)
+    expect(page.locator(STATUS)).to_have_text(STARTING, timeout=10_000)
+    answers.status = None
+    connected(page, timeout=30_000)
+    answers.status = 409
+    sockets.drop()
+    expect(page.locator(STATUS)).to_contain_text(STOPPED, timeout=15_000)
+
+
 # 時間切れは AbortSignal の実際の時間で測る
 def test_unanswered_request_is_given_up_and_retried(page, origin, desktop):
     log_in(page, origin)
@@ -415,6 +431,7 @@ def test_disconnect_during_logout_is_not_retried(page, origin, desktop):
     sockets.drop()
     page.wait_for_timeout(5_000)
     assert answers.urls == []
+    expect(page.locator("#reconnect")).to_be_hidden()
     logout.release()
     expect(page.locator("#login")).to_be_visible()
 
@@ -459,6 +476,7 @@ def test_answer_arriving_during_logout_is_not_used(page, origin, desktop):
 def test_failed_logout_says_so_and_stays(page, origin, desktop, status, abort):
     log_in(page, origin)
     connected(page)
+    answers = Answers(page)
     page.route(
         "**/api/logout",
         lambda route: route.abort() if abort else route.fulfill(status=status, content_type="application/json", body="{}"),
@@ -466,8 +484,63 @@ def test_failed_logout_says_so_and_stays(page, origin, desktop, status, abort):
     page.get_by_role("button", name="ログアウト").click()
     expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
     assert page.url.endswith("/desktop.html")
+    # 接続したままなので、取り直さない
+    page.wait_for_timeout(3_000)
+    assert answers.urls == []
+    expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
     expect(page.locator("#cad")).to_be_enabled()
     expect(page.locator("#reconnect")).to_be_hidden()
+
+
+def test_logout_answered_with_401_goes_to_login(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    # すでにセッションがない応答を作る
+    page.route("**/api/logout", lambda route: route.fulfill(status=401, content_type="application/json", body="{}"))
+    page.route("**/api/me", lambda route: route.fulfill(status=401, content_type="application/json", body="{}"))
+    page.get_by_role("button", name="ログアウト").click()
+    expect(page.locator("#login")).to_be_visible()
+
+
+def test_button_during_logout_sends_nothing(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    stuck(page, answers, status=503)
+    expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
+    logout = HeldLogout(page)
+    click_logout(page)
+    count = len(answers.urls)
+    page.locator("#reconnect").click()
+    run_time(page, 5_000)
+    assert len(answers.urls) == count
+    logout.release()
+    expect(page.locator("#login")).to_be_visible()
+
+
+@pytest.mark.parametrize("ended", ["refused", "given_up", "start_wait"])
+def test_failed_logout_does_not_resume_what_had_ended(page, origin, desktop, ended):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    if ended == "refused":
+        stuck(page, answers, status=404)
+    elif ended == "given_up":
+        stuck(page, answers, status=503)
+        expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
+        run_time(page, WINDOW_MS + 40_000)
+    else:
+        stuck(page, answers, status=202)
+        expect(page.locator(STATUS)).to_have_text(STARTING, timeout=10_000)
+        run_time(page, 190_000)
+    expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
+    count = len(answers.urls)
+    page.route("**/api/logout", lambda route: route.abort())
+    page.get_by_role("button", name="ログアウト").click()
+    expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
+    run_time(page, 30_000)
+    assert len(answers.urls) == count
+    expect(page.locator("#reconnect")).to_be_visible()
 
 
 def test_failed_logout_resumes_a_dropped_screen(page, origin, desktop):

@@ -687,6 +687,8 @@ async def desktop_console(request: Request, response: Response, start: bool = Tr
     except VmNotFound:
         audit("desktop.console", "not_found")
         raise ApiError(404, "not_found") from None
+    # 起動を確かめたので、次に止まったときの依頼を待たせない
+    state.desktop_starts.pop(vmid, None)
     token = state.console_grants.issue(actor.session_hash, vmid)
     if token is None:
         raise ApiError(429, "too_many_requests")

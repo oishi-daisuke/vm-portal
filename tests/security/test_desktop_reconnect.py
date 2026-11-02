@@ -14,7 +14,8 @@ from tests.conftest import PASSWORD
 from tests.fakes import ORIGIN, settings_for
 from tests.security.test_desktop import DESKTOP, PATH, dana, desktop_db, open_socket, starts  # noqa: F401
 from vm_portal import app as app_module
-from vm_portal.app import create_app
+from vm_portal import auth
+from vm_portal.app import COOKIE, create_app
 from vm_portal.config import REPO_ROOT, ConfigError, Settings
 from vm_portal.console import RFB_VERSION
 
@@ -59,6 +60,18 @@ def test_asking_still_starts_the_desktop(dana, fake_pve, url):
     assert response.status_code == 202
     assert response.json() == {"state": "starting"}
     assert len(starts(fake_pve)) == 1
+
+
+@pytest.mark.parametrize("url", [PATH, RESUME])
+def test_asking_again_after_it_ran_reaches_pve(dana, fake_pve, url):
+    # 起動してから止められた VM への依頼は、前回の依頼のすぐ後でも届く
+    fake_pve.vms[DESKTOP]["status"] = "stopped"
+    assert dana.post(PATH).status_code == 202
+    fake_pve.vms[DESKTOP]["status"] = "running"
+    assert dana.post(url).status_code == 201
+    fake_pve.vms[DESKTOP]["status"] = "stopped"
+    assert dana.post(PATH).status_code == 202
+    assert len(starts(fake_pve)) == 2
 
 
 def test_body_does_not_change_start(dana, fake_pve):
@@ -142,11 +155,13 @@ def test_session_limit_reaches_cookie_and_database(tmp_path, fake_pve, db, monke
         response = client.post("/api/login", json={"username": "alice", "password": PASSWORD})
         assert response.status_code == 200
         assert "Max-Age=10800" in response.headers["set-cookie"]
-        # 期限の直前まで有効で、期限で無効になる。操作しても延びない
+        session = auth.token_hash(response.cookies[COOKIE])
+        # 期限の直前まで有効で、期限で無効になる。操作しても延びない。httpx が期限で Cookie を捨てるので DB を直接見る
         monkeypatch.setattr(time, "time", lambda: now + 10799)
         assert client.get("/api/me").status_code == 200
+        assert db.session_user(session) is not None
         monkeypatch.setattr(time, "time", lambda: now + 10801)
-        assert client.get("/api/me").status_code == 401
+        assert db.session_user(session) is None
 
 
 def test_console_limit_reaches_the_relay(tmp_path, fake_pve, desktop_db, monkeypatch):

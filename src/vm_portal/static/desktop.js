@@ -8,7 +8,7 @@ const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000];
 const RETRY_WINDOW_MS = 300000;
 // これより短い接続の切断は同じ障害として数える。監査ログを増やし続けないため
 const STABLE_MS = 60000;
-// 応答や接続が返らないまま止まらないようにする。ポータルの PVE の待ちより長くする
+// 応答や接続が返らないまま止まらないようにする。打ち切っても再試行に戻る
 const REQUEST_MS = 60000;
 const CONNECT_MS = 60000;
 const STOPPED = "デスクトップが動いていません。「再接続」で起動を依頼します。";
@@ -26,6 +26,8 @@ let socketOpen = false;
 let timer = null;
 let attempt = 0;
 let leaving = false;
+// 諦めた後は、利用者が押すまで要求しない
+let finished = false;
 
 function setStatus(text) {
   $("console-status").textContent = text;
@@ -36,6 +38,7 @@ function post(url) {
 }
 
 function disconnected(text) {
+  finished = true;
   retryStarted = 0;
   retries = 0;
   startedWaiting = 0;
@@ -100,6 +103,7 @@ async function connect() {
   if (leaving) {
     return;
   }
+  finished = false;
   $("reconnect").hidden = true;
   const mine = ++attempt;
   const start = mayStart;
@@ -167,7 +171,7 @@ $("logout").addEventListener("click", async () => {
     return;
   }
   leaving = false;
-  if (!socketOpen) {
+  if (!socketOpen && !finished) {
     retry(RECONNECTING, FAILED);
   }
   setStatus("ログアウトできませんでした。もう一度お試しください。");
