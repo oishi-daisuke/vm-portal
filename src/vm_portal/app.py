@@ -698,8 +698,10 @@ async def _start_desktop(state, vmid, status, audit):
     state.desktop_starts[vmid] = now
     try:
         await state.pve.power(vmid, "start")
-    except PveError:
-        state.desktop_starts.pop(vmid, None)
+    except PveError as error:
+        # 届いた可能性があれば、切り替え先へ重ねて送らないよう、待ち時間を残す
+        if error.definitive:
+            state.desktop_starts.pop(vmid, None)
         audit("desktop.start", "failed")
         raise
     audit("desktop.start", "accepted")

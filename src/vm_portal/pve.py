@@ -153,11 +153,10 @@ class PveHttp:
 
     @staticmethod
     def _may_resend(method, error):
-        """別のノードへ送り直してよいか。変更の依頼は、実行されていないと確定できるときだけ送り直す。"""
-        if isinstance(error.__cause__, NOT_DELIVERED) or error.status == 401:
+        """別のノードへ送り直してよいか。変更の依頼は、届いていないと確定できるときだけ送り直す。"""
+        if isinstance(error.__cause__, NOT_DELIVERED):
             return True
-        # 595 と 596 は、接続先から VM のノードへ届かないという応答で、他の接続先でも同じになる
-        return method == "GET" and (error.status is None or 500 < error.status < 595)
+        return method == "GET" and not error.definitive
 
     async def _request(self, method, path, **kwargs):
         """接続先を順に試す。切り替えた接続先を使い続ける。"""
@@ -179,7 +178,10 @@ class PveHttp:
         raise failure
 
     async def _read_everywhere(self, path, **kwargs):
-        """全接続先の応答を返す。孤立したノードはクラスタの古い内容を返すので、ないと判断するときに使う。"""
+        """全接続先の応答を返す。孤立したノードはクラスタの古い内容を返すので、ないと判断するときに使う。
+        起動時に接続先を絞っていれば、残りのノードが孤立している場合と区別できないので PveError にする。"""
+        if len(self._active) < len(self._urls):
+            raise PveError("起動時に確かめられなかった接続先があります")
         return [await self._request_at(index, "GET", path, **kwargs) for index in self._active]
 
     async def _request_at(self, index, method, path, **kwargs):
@@ -218,6 +220,9 @@ class PveHaClient(PveHttp):
     async def affinity_rules(self):
         rules = await self._request("GET", "/cluster/ha/rules", params={"type": RESOURCE_AFFINITY})
         return [rule for rule in rules if rule.get("type") == RESOURCE_AFFINITY]
+
+    async def affinity_rule_ids(self):
+        return {rule["rule"] for rule in await self.affinity_rules()}
 
     async def rule_ids_on_every_endpoint(self):
         """どれかの接続先にあるルールの ID を返す。届かない接続先があれば PveError になる。"""

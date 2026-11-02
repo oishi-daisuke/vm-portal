@@ -4,11 +4,12 @@ import json
 import time
 from urllib.parse import urlsplit
 
+import certifi
 import pytest
 
 from tests.live import ssh
 from vm_portal.config import parse_api_urls
-from vm_portal.pve import PveClient, supports
+from vm_portal.pve import NOT_DELIVERED, PveClient, PveError, PveHaClient, supports
 
 pytestmark = pytest.mark.contract
 
@@ -76,6 +77,21 @@ def test_every_node_serves_the_token_with_the_cluster_ca(client_for, node_urls, 
         assert parse_api_urls(url) == (url,)
         assert supports(run(client_for(url), lambda pve: pve.version()), "9.2")
         assert run(client_for(url), lambda pve: pve.all_vmids()) == expected
+
+
+def test_both_tokens_can_read_every_node(env, ca_file, client_for, node_urls, test_vm):
+    """ないと判断するときの読み取りは、全ノードへ送る。"""
+    assert run(client_for(*node_urls), lambda pve: pve.vmids_on_every_endpoint()) == run(client_for(), lambda pve: pve.all_vmids())
+    ha = PveHaClient(tuple(node_urls), env["PVE_HA_TOKEN_ID"], env["PVE_HA_TOKEN_SECRET"], ca_file)
+    assert isinstance(run(ha, lambda client: client.rule_ids_on_every_endpoint()), set)
+
+
+def test_certificate_failure_counts_as_not_delivered(env):
+    """クラスタの CA を信頼しないと接続できず、変更の依頼を次へ送ってよい失敗になる。トークンは送られない。"""
+    client = PveClient(parse_api_urls(env["PVE_API_URL"])[0], env["PVE_TOKEN_ID"], env["PVE_TOKEN_SECRET"], certifi.where())
+    with pytest.raises(PveError) as error:
+        run(client, lambda pve: pve.version())
+    assert isinstance(error.value.__cause__, NOT_DELIVERED)
 
 
 def test_read_moves_past_a_dead_endpoint(client_for, node_urls, test_vm):

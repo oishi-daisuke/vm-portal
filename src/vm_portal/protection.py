@@ -495,11 +495,16 @@ async def write_ha(vmid: VmId, body: HaRequest, request: Request):
 
 async def _forget_stale_rules(state, tenant_id):
     """管理者が PVE で消したルールを記録から外す。"""
+    present = await state.pve_ha.affinity_rule_ids()
+    stale = [rule for rule in state.db.rules(tenant_id) if rule["id"] not in present]
+    if not stale:
+        return  # 止まったノードで待たないよう、全接続先には消すときだけ聞く
     try:
         present = await state.pve_ha.rule_ids_on_every_endpoint()
     except PveError:
-        return  # 全接続先に聞けないときは消さず、次の確認に任せる
-    for rule in state.db.rules(tenant_id):
+        logger.warning("全接続先に聞けないので、PVE にないルールの記録を残します")
+        return
+    for rule in stale:
         if rule["id"] not in present:
             state.db.delete_rule(rule["id"])
 

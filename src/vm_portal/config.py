@@ -54,6 +54,8 @@ def _api_url(value):
             raise ValueError(value)
         if match["host"].startswith("["):
             ipaddress.IPv6Address(match["host"][1:-1])
+        elif re.fullmatch(r"[0-9.]+", match["host"]):
+            ipaddress.IPv4Address(match["host"])
         if match["port"] and not 0 < int(match["port"]) <= 65535:
             raise ValueError(value)
     except ValueError:
