@@ -1,5 +1,4 @@
 """デスクトップの自動再接続を実際のブラウザで確認する（REQ-017）。失敗の種類はブラウザの中で応答を差し替えて作る。"""
-import re
 import time
 
 import pytest
@@ -266,24 +265,30 @@ def test_failed_logout_says_so(page, origin, desktop):
 
 # すぐに切れる接続
 class Sockets:
-    """コンソールの WebSocket を実際のポータルへ通し、テストから閉じられるようにする。"""
+    """開いた WebSocket をページの中で覚えて、テストから閉じられるようにする。"""
 
     def __init__(self, page):
-        self.opened = []
-        page.route_web_socket(re.compile(r".*/ws/console/.*"), self._handle)
-
-    def _handle(self, socket):
-        socket.connect_to_server()
-        self.opened.append(socket)
+        self.page = page
+        page.add_init_script("""
+          window.openedSockets = [];
+          // noVNC は本物のプロトタイプと定数を見るので、作るところだけを横取りする
+          window.WebSocket = new Proxy(window.WebSocket, {
+            construct(target, args) {
+              const socket = new target(...args);
+              window.openedSockets.push(socket);
+              return socket;
+            },
+          });
+        """)
 
     def drop(self):
-        self.opened[-1].close(code=1011)
+        self.page.evaluate("window.openedSockets.at(-1).close()")
 
 
+# 実際の接続を使うので、ここからは実際の時間で測る
 def test_short_connections_count_as_one_failure(page, origin, desktop):
     sockets = Sockets(page)
     answers = Answers(page)
-    page.clock.install()
     log_in(page, origin)
     connected(page)
     # 接続してすぐ切れると、間隔を引き継いで広げ続ける
@@ -291,9 +296,9 @@ def test_short_connections_count_as_one_failure(page, origin, desktop):
         answers.urls.clear()
         sockets.drop()
         expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=10_000)
-        run_time(page, delay - 500, step=250)
+        page.wait_for_timeout(delay - 500)
         assert answers.urls == [], delay
-        run_time(page, 1_000, step=250)
+        page.wait_for_timeout(1_500)
         assert len(answers.urls) == 1, delay
         connected(page, timeout=30_000)
 
@@ -301,20 +306,18 @@ def test_short_connections_count_as_one_failure(page, origin, desktop):
 def test_long_connection_starts_counting_again(page, origin, desktop):
     sockets = Sockets(page)
     answers = Answers(page)
-    page.clock.install()
     log_in(page, origin)
     connected(page)
     for _ in range(3):
         sockets.drop()
         expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=10_000)
-        run_time(page, 9_000, step=250)
         connected(page, timeout=30_000)
-    # 60 秒つながっていれば、次の切断は最初の間隔に戻る
-    page.clock.fast_forward(61_000)
+    # 60 秒つながっていれば、次の切断は最初の間隔に戻る。引き継ぐと 8 秒待つ
+    page.wait_for_timeout(61_000)
     answers.urls.clear()
     sockets.drop()
     expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=10_000)
-    run_time(page, 1_500, step=250)
+    page.wait_for_timeout(2_000)
     assert len(answers.urls) == 1
     connected(page, timeout=30_000)
 
@@ -322,21 +325,18 @@ def test_long_connection_starts_counting_again(page, origin, desktop):
 def test_flapping_connection_gives_up(page, origin, desktop):
     sockets = Sockets(page)
     answers = Answers(page)
-    page.clock.install()
     log_in(page, origin)
     connected(page)
     # 接続に成功してもすぐ切れるなら、5 分で諦める。監査ログを増やし続けない
-    deadline = time.time() + 180
-    while time.time() < deadline:
-        sockets.drop()
-        expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=10_000)
-        run_time(page, 31_000)
-        if page.locator(STATUS).text_content().strip() == "切断されました":
-            break
-        connected(page, timeout=30_000)
-    expect(page.locator(STATUS)).to_have_text("切断されました")
+    status = page.locator(STATUS)
+    deadline = time.time() + 400
+    while status.text_content().strip() != "切断されました":
+        assert time.time() < deadline, "諦めませんでした"
+        if status.text_content().strip() == "接続しました":
+            sockets.drop()
+        page.wait_for_timeout(200)
     expect(page.locator("#reconnect")).to_be_visible()
     count = len(answers.urls)
     assert count <= 15
-    run_time(page, 120_000, step=10_000)
+    page.wait_for_timeout(45_000)
     assert len(answers.urls) == count
