@@ -672,6 +672,23 @@ def test_narrowed_endpoints_are_tried_in_order_without_the_excluded_one():
     assert endpoints.hosts() == ["third", "first"]
 
 
+def test_excluded_endpoint_is_not_tried_even_when_the_others_are_down():
+    down = httpx.ConnectError("refused")
+    endpoints = Endpoints()
+    client = client_for(endpoints, (FIRST, SECOND, THIRD))
+    client.keep_endpoints([0, 2])
+
+    async def scenario():
+        endpoints.behaviors = {"first": down}
+        await client.version()
+        endpoints.calls.clear()
+        endpoints.behaviors = {"first": down, "third": down}
+        with pytest.raises(PveError):
+            await client.version()
+    run(scenario())
+    assert endpoints.hosts() == ["third", "first"]
+
+
 @pytest.mark.parametrize("failure", [httpx.ConnectError("refused"), 401])
 def test_first_usable_endpoint_is_used_from_the_start(tmp_path, db, failure):
     """認証で断られるノードも、起動時の確認で切り替え先から外れる。"""
