@@ -13,8 +13,11 @@ TENANT = "e2e-reconnect"
 USER = "e2e-reconnect-user"
 STATUS = "#console-status"
 CONSOLE = "**/api/desktop/console*"
-STOPPED = "デスクトップが停止しています。"
+STOPPED = "デスクトップが動いていません。"
 GIVEN_UP = "接続できませんでした。"
+RECONNECTING = "接続し直しています…"
+STARTING = "デスクトップを起動しています…"
+LOGOUT_FAILED = "ログアウトできませんでした。もう一度お試しください。"
 WINDOW_MS = 300_000
 
 
@@ -70,6 +73,11 @@ def connected(page, timeout=120_000):
     expect(page.locator("#cad")).to_be_enabled()
 
 
+def only_first_asks_to_start(urls):
+    assert urls[0].endswith("/api/desktop/console")
+    assert all(url.endswith("?start=false") for url in urls[1:])
+
+
 class Answers:
     """コンソールの接続権の要求を数え、指定があれば応答を差し替える。"""
 
@@ -77,16 +85,54 @@ class Answers:
         self.urls = []
         self.status = None
         self.abort = False
+        self.hold = False
         page.route(CONSOLE, self._handle)
 
     def _handle(self, route):
         self.urls.append(route.request.url)
+        if self.hold:
+            return
         if self.abort:
             route.abort()
         elif self.status is None:
             route.continue_()
         else:
             route.fulfill(status=self.status, content_type="application/json", body="{}")
+
+
+class HeldLogout:
+    """ログアウトの応答を止めておく。ページが移動すると再試行の有無を確かめられないため。"""
+
+    def __init__(self, page):
+        self.routes = []
+        page.route("**/api/logout", lambda route: self.routes.append(route))
+
+    def release(self):
+        self.routes[0].continue_()
+
+    def fail(self):
+        self.routes[0].abort()
+
+
+class Sockets:
+    """開いた WebSocket をページの中で覚えて、テストから閉じられるようにする。"""
+
+    def __init__(self, page):
+        self.page = page
+        page.add_init_script("""
+          window.openedSockets = [];
+          // noVNC は本物のプロトタイプと定数を見るので、作るところだけを横取りする
+          window.WebSocket = new Proxy(window.WebSocket, {
+            construct(target, args) {
+              const socket = new target(...args);
+              window.openedSockets.push(socket);
+              return socket;
+            },
+          });
+        """)
+
+    def drop(self):
+        self.page.evaluate("window.openedSockets.at(-1).close()")
 
 
 def stuck(page, answers, *, status=None, abort=False):
@@ -104,15 +150,23 @@ def run_time(page, milliseconds, step=1_000):
     page.wait_for_timeout(200)
 
 
+def click_logout(page):
+    page.get_by_role("button", name="ログアウト").click()
+    page.wait_for_timeout(200)
+
+
 # 実際の切断
 def test_reconnects_by_itself_after_portal_restart(page, origin, desktop, env):
     log_in(page, origin)
-    answers = Answers(page)
     connected(page)
+    answers = Answers(page)
     ssh(env, desktop["portal"], "sudo systemctl restart vm-portal")
     # 切れてから戻るまで、ボタンを押さない
+    deadline = time.time() + 60
+    while not answers.urls:
+        assert time.time() < deadline, "接続権を取り直していません"
+        page.wait_for_timeout(200)
     connected(page, timeout=90_000)
-    assert answers.urls, "接続権を取り直していません"
     assert all(url.endswith("?start=false") for url in answers.urls)
     assert page.locator("#reconnect").is_hidden()
 
@@ -135,7 +189,7 @@ def test_stopped_desktop_stays_stopped_until_asked(page, origin, desktop, env):
     answers.urls.clear()
     page.locator("#reconnect").click()
     connected(page)
-    assert answers.urls[0].endswith("/api/desktop/console")
+    only_first_asks_to_start(answers.urls)
     assert vm_status(env, desktop) == "running"
 
 
@@ -153,14 +207,21 @@ def test_disabled_account_returns_to_login_without_retrying(page, origin, deskto
         desktop["admin"](f"user-enable {USER}")
 
 
-def test_logout_stops_a_connected_screen_from_coming_back(page, origin, desktop):
-    log_in(page, origin)
-    connected(page)
+def test_refused_socket_does_not_ask_to_start_again(page, origin, desktop):
+    # 同時接続の上限などで拒否され続けるタブが、止められた VM を起動しないようにする
+    page.add_init_script("""
+      window.WebSocket = new Proxy(window.WebSocket, {
+        construct(target, args) {
+          return new target(args[0].split("/ws/console/")[0] + "/ws/console/refused", args[1]);
+        },
+      });
+    """)
     answers = Answers(page)
-    page.get_by_role("button", name="ログアウト").click()
-    expect(page.locator("#login")).to_be_visible()
-    page.wait_for_timeout(8_000)
-    assert answers.urls == []
+    log_in(page, origin)
+    expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=120_000)
+    page.wait_for_timeout(4_000)
+    assert len(answers.urls) >= 2
+    only_first_asks_to_start(answers.urls)
 
 
 # 失敗の種類ごとの動作
@@ -213,16 +274,63 @@ def test_retry_spacing_grows(page, origin, desktop):
     assert len(answers.urls) == 4
 
 
-def test_page_load_may_still_start_while_retrying(page, origin, desktop):
-    # 接続に成功するまでは、利用者が開いたときの依頼が続く
+def test_only_the_first_request_may_start(page, origin, desktop):
     log_in(page, origin)
     connected(page)
     answers = Answers(page)
     stuck(page, answers, status=503)
     expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
     run_time(page, 4_000)
-    assert len(answers.urls) >= 2
-    assert all(url.endswith("/api/desktop/console") for url in answers.urls)
+    assert len(answers.urls) >= 3
+    only_first_asks_to_start(answers.urls)
+
+
+def test_start_wait_does_not_ask_again_and_gives_up(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    stuck(page, answers, status=202)
+    expect(page.locator(STATUS)).to_have_text(STARTING, timeout=10_000)
+    # 起動の依頼の後は 409 でも待つ
+    answers.status = 409
+    run_time(page, 150_000)
+    expect(page.locator(STATUS)).to_have_text(STARTING)
+    assert len(answers.urls) >= 3
+    only_first_asks_to_start(answers.urls)
+    run_time(page, 40_000)
+    expect(page.locator(STATUS)).to_have_text("起動に時間がかかっています。もう一度お試しください。")
+    expect(page.locator("#reconnect")).to_be_visible()
+    count = len(answers.urls)
+    run_time(page, 60_000)
+    assert len(answers.urls) == count
+
+
+def test_button_starts_the_start_wait_again(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    stuck(page, answers, status=202)
+    expect(page.locator(STATUS)).to_have_text(STARTING, timeout=10_000)
+    answers.status, answers.abort = None, True
+    run_time(page, 200_000)
+    answers.status, answers.abort = 202, False
+    page.locator("#reconnect").click()
+    expect(page.locator(STATUS)).to_have_text(STARTING)
+
+
+def test_stopped_message_stays_after_giving_up(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    stuck(page, answers, status=503)
+    expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
+    answers.status = 409
+    run_time(page, WINDOW_MS + 40_000)
+    expect(page.locator(STATUS)).to_contain_text(STOPPED)
+    expect(page.locator("#reconnect")).to_be_visible()
+    count = len(answers.urls)
+    run_time(page, 120_000, step=10_000)
+    assert len(answers.urls) == count
 
 
 def test_button_retries_at_once_and_starts_counting_again(page, origin, desktop):
@@ -236,9 +344,79 @@ def test_button_retries_at_once_and_starts_counting_again(page, origin, desktop)
     page.locator("#reconnect").click()
     page.wait_for_timeout(200)
     assert len(answers.urls) == count + 1
-    # 待っていた再試行は取り消され、間隔は最初に戻る
+    # 間隔は最初に戻る
     run_time(page, 1_000)
     assert len(answers.urls) == count + 2
+
+
+def test_button_cancels_the_pending_retry(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    stuck(page, answers, status=503)
+    expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
+    run_time(page, 15_000)
+    count = len(answers.urls)
+    # 応答を待つ間に、待っていた再試行が重ならない
+    answers.hold = True
+    page.locator("#reconnect").click()
+    run_time(page, 40_000)
+    assert len(answers.urls) == count + 1
+
+
+# 時間切れは AbortSignal の実際の時間で測る
+def test_unanswered_request_is_given_up_and_retried(page, origin, desktop):
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    answers.hold = True
+    page.goto(page.url)
+    page.wait_for_timeout(55_000)
+    assert len(answers.urls) == 1
+    expect(page.locator(STATUS)).not_to_contain_text(RECONNECTING)
+    expect(page.locator(STATUS)).to_contain_text(RECONNECTING, timeout=10_000)
+    expect(page.locator("#reconnect")).to_be_visible()
+
+
+def test_unanswered_socket_is_given_up_and_retried(page, origin, desktop):
+    # 応答しない WebSocket の代わりを渡す。noVNC は直接のプロトタイプに次の名前があるかを見る
+    page.add_init_script("""
+      class Unanswered {
+        send() {}
+        close() {
+          this.readyState = 3;
+          if (this.onclose) { this.onclose({ code: 1006, reason: "" }); }
+        }
+      }
+      for (const name of ["binaryType", "onerror", "onmessage", "onopen", "onclose", "protocol"]) {
+        Unanswered.prototype[name] = null;
+      }
+      Unanswered.prototype.readyState = 0;
+      window.WebSocket = new Proxy(window.WebSocket, { construct() { return new Unanswered(); } });
+    """)
+    answers = Answers(page)
+    log_in(page, origin)
+    expect(page.locator(STATUS)).to_have_text("接続中…", timeout=120_000)
+    count = len(answers.urls)
+    page.wait_for_timeout(55_000)
+    assert len(answers.urls) == count
+    expect(page.locator(STATUS)).to_contain_text("切断されました", timeout=15_000)
+    expect(page.locator("#reconnect")).to_be_visible()
+
+
+# ログアウト
+def test_disconnect_during_logout_is_not_retried(page, origin, desktop):
+    sockets = Sockets(page)
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    logout = HeldLogout(page)
+    click_logout(page)
+    sockets.drop()
+    page.wait_for_timeout(5_000)
+    assert answers.urls == []
+    logout.release()
+    expect(page.locator("#login")).to_be_visible()
 
 
 def test_logout_cancels_the_pending_retry(page, origin, desktop):
@@ -247,45 +425,70 @@ def test_logout_cancels_the_pending_retry(page, origin, desktop):
     answers = Answers(page)
     stuck(page, answers, status=503)
     expect(page.locator("#reconnect")).to_be_visible(timeout=10_000)
-    page.get_by_role("button", name="ログアウト").click()
-    expect(page.locator("#login")).to_be_visible()
+    logout = HeldLogout(page)
+    click_logout(page)
     count = len(answers.urls)
-    page.wait_for_timeout(3_000)
+    # ログアウトの要求の時間切れ（60 秒）より短く進める
+    run_time(page, 40_000)
     assert len(answers.urls) == count
+    logout.release()
+    expect(page.locator("#login")).to_be_visible()
 
 
-def test_failed_logout_says_so(page, origin, desktop):
+def test_answer_arriving_during_logout_is_not_used(page, origin, desktop):
     log_in(page, origin)
     connected(page)
-    page.route("**/api/logout", lambda route: route.abort())
+    held = []
+    page.route(CONSOLE, lambda route: held.append(route))
+    page.goto(page.url)
+    page.wait_for_timeout(500)
+    assert held
+    logout = HeldLogout(page)
+    click_logout(page)
+    # 接続権を受け取っても、接続を開かない
+    sockets = []
+    page.on("websocket", lambda socket: sockets.append(socket))
+    held[0].continue_()
+    page.wait_for_timeout(2_000)
+    assert sockets == []
+    logout.release()
+    expect(page.locator("#login")).to_be_visible()
+
+
+@pytest.mark.parametrize("status,abort", [(None, True), (503, False), (502, False)])
+def test_failed_logout_says_so_and_stays(page, origin, desktop, status, abort):
+    log_in(page, origin)
+    connected(page)
+    page.route(
+        "**/api/logout",
+        lambda route: route.abort() if abort else route.fulfill(status=status, content_type="application/json", body="{}"),
+    )
     page.get_by_role("button", name="ログアウト").click()
-    expect(page.locator(STATUS)).to_have_text("ログアウトできませんでした。もう一度お試しください。")
-    assert "desktop.html" in page.url
+    expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
+    assert page.url.endswith("/desktop.html")
+    expect(page.locator("#cad")).to_be_enabled()
+    expect(page.locator("#reconnect")).to_be_hidden()
 
 
-# すぐに切れる接続
-class Sockets:
-    """開いた WebSocket をページの中で覚えて、テストから閉じられるようにする。"""
-
-    def __init__(self, page):
-        self.page = page
-        page.add_init_script("""
-          window.openedSockets = [];
-          // noVNC は本物のプロトタイプと定数を見るので、作るところだけを横取りする
-          window.WebSocket = new Proxy(window.WebSocket, {
-            construct(target, args) {
-              const socket = new target(...args);
-              window.openedSockets.push(socket);
-              return socket;
-            },
-          });
-        """)
-
-    def drop(self):
-        self.page.evaluate("window.openedSockets.at(-1).close()")
+def test_failed_logout_resumes_a_dropped_screen(page, origin, desktop):
+    sockets = Sockets(page)
+    log_in(page, origin)
+    connected(page)
+    answers = Answers(page)
+    logout = HeldLogout(page)
+    click_logout(page)
+    sockets.drop()
+    page.wait_for_timeout(1_000)
+    logout.fail()
+    expect(page.locator(STATUS)).to_have_text(LOGOUT_FAILED)
+    expect(page.locator("#reconnect")).to_be_visible()
+    connected(page, timeout=30_000)
+    assert all(url.endswith("?start=false") for url in answers.urls)
+    assert len(answers.urls) == 1
+    expect(page.locator("#screen canvas")).to_have_count(1)
 
 
-# 実際の接続を使うので、ここからは実際の時間で測る
+# すぐに切れる接続。実際の接続を使うので、実際の時間で測る
 def test_short_connections_count_as_one_failure(page, origin, desktop):
     sockets = Sockets(page)
     answers = Answers(page)
