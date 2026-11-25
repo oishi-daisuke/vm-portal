@@ -37,7 +37,7 @@
 | boolean.py | 5.0 | 推移的依存 | 開発時 | BSD-2-Clause | 直接の依存が必要とする | #8 |
 | CacheControl | 0.14.4 | 推移的依存 | 開発時 | Apache-2.0 | 直接の依存が必要とする | #8 |
 | chardet | 7.7.0 | 推移的依存 | 開発時 | 0BSD | 直接の依存が必要とする | #8 |
-| colorama | 0.4.6 | 推移的依存 | 開発時（Windows） | BSD-3-Clause | pytest が Windows で必要とする | #44 |
+| colorama | 0.4.6 | 推移的依存 | 開発時（Windows） | BSD-3-Clause | pytest が Windows で必要とする | #45 |
 | charset-normalizer | 3.5.2 | 推移的依存 | 開発時 | MIT | 直接の依存が必要とする | #8 |
 | cyclonedx-bom | 7.6.0 | SBOM の生成 | 開発時 | Apache-2.0 | CycloneDX 形式を生成する | #8 |
 | cyclonedx-python-lib | 11.12.0 | 推移的依存 | 開発時 | Apache-2.0 | 直接の依存が必要とする | #8 |
