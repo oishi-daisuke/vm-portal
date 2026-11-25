@@ -114,6 +114,19 @@ def _limit_hours(env, name):
     return int(value)
 
 
+ADMIN_GUI_OFF = "off"
+ADMIN_GUI_SAME_ORIGIN = "same-origin"
+ADMIN_GUI_VALUES = (ADMIN_GUI_OFF, ADMIN_GUI_SAME_ORIGIN)
+
+
+def _admin_gui(env):
+    # 値はシェルで読む portal.env にも入る
+    value = env.get("PORTAL_ADMIN_GUI", "").strip() or ADMIN_GUI_OFF
+    if value not in ADMIN_GUI_VALUES:
+        raise ConfigError("PORTAL_ADMIN_GUI は " + "、".join(ADMIN_GUI_VALUES) + " のどれかにしてください")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     pve_api_urls: tuple[str, ...]
@@ -138,6 +151,7 @@ class Settings:
     pve_ha_token_id: str = ""
     pve_ha_token_secret: str = field(default="", repr=False)
     trusted_proxies: tuple[str, ...] = ()
+    admin_gui: str = ADMIN_GUI_OFF
 
     @classmethod
     def from_env(cls, env=None):
@@ -158,4 +172,5 @@ class Settings:
             pve_ha_token_id=env.get("PVE_HA_TOKEN_ID", "").strip(),
             pve_ha_token_secret=env.get("PVE_HA_TOKEN_SECRET", "").strip(),
             trusted_proxies=parse_trusted_proxies(env.get("PORTAL_TRUSTED_PROXIES", "")),
+            admin_gui=_admin_gui(env),
         )

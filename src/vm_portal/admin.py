@@ -7,7 +7,7 @@ import re
 import sqlite3
 import sys
 
-from . import auth
+from . import auth, totp
 from .config import REPO_ROOT, Settings
 from .db import ASSIGNED, Database
 from .matrix import load_matrix
@@ -23,10 +23,13 @@ from .pve import (
     vm_memory_mb,
 )
 
-READ_ONLY_COMMANDS = {"tenant-list", "token-privileges"}
+READ_ONLY_COMMANDS = {"tenant-list", "token-privileges", "admin-list"}
 ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
 CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 BRIDGE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
+ADMIN_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+# 管理者は全テナントを扱うため、利用者より長くする
+ADMIN_PASSWORD_MIN = 16
 
 
 def _read_password(from_stdin):
@@ -77,6 +80,15 @@ def _parser():
     commands.add_parser("user-disable").add_argument("username")
     commands.add_parser("user-enable").add_argument("username")
     commands.add_parser("user-delete").add_argument("username")
+    admin_add = commands.add_parser("admin-add")
+    admin_add.add_argument("username")
+    admin_add.add_argument("--password-stdin", action="store_true")
+    commands.add_parser("admin-list")
+    for command in ("admin-disable", "admin-enable", "admin-delete", "admin-totp-reset"):
+        commands.add_parser(command).add_argument("username")
+    admin_password = commands.add_parser("admin-password")
+    admin_password.add_argument("username")
+    admin_password.add_argument("--password-stdin", action="store_true")
     assign = commands.add_parser("vm-assign")
     assign.add_argument("vmid", type=int)
     assign.add_argument("--tenant", required=True)
@@ -107,6 +119,25 @@ def _parser():
         access.add_argument("network_id")
         access.add_argument("--tenant", required=True)
     return parser
+
+
+def _check_admin_name(username):
+    if not ADMIN_NAME.fullmatch(username):
+        raise SystemExit("管理者の名前は英小文字、数字、. _ - で 64 文字以内にしてください")
+
+
+def _admin_password(from_stdin):
+    password = _read_password(from_stdin)
+    if len(password) < ADMIN_PASSWORD_MIN:
+        raise SystemExit(f"管理者のパスワードは{ADMIN_PASSWORD_MIN}文字以上にしてください")
+    return password
+
+
+def _print_totp(username, secret):
+    # TOTP の秘密は、ここでだけ表示する。監査ログと画面には出さない
+    print("認証アプリに次のどちらかを登録してください。この表示は一度だけです。")
+    print(f"秘密: {secret}")
+    print(f"URI: {totp.provisioning_uri(secret, username)}")
 
 
 def _require_change(changed, target):
@@ -298,6 +329,32 @@ def _apply(args, db, matrix, pve):
         case "user-delete":
             _require_change(db.delete_user(args.username), args.username)
             return args.username, None, "ok"
+        case "admin-add":
+            _check_admin_name(args.username)
+            password = _admin_password(args.password_stdin)
+            secret = totp.new_secret()
+            db.add_admin(args.username, auth.hash_password(password), secret)
+            _print_totp(args.username, secret)
+            return f"admin:{args.username}", None, "ok"
+        case "admin-list":
+            for admin in db.admins():
+                print(f"{admin['username']} enabled={bool(admin['enabled'])}")
+            return None
+        case "admin-disable" | "admin-enable":
+            _require_change(db.set_admin_enabled(args.username, args.command == "admin-enable"), args.username)
+            return f"admin:{args.username}", None, "ok"
+        case "admin-delete":
+            _require_change(db.delete_admin(args.username), args.username)
+            return f"admin:{args.username}", None, "ok"
+        case "admin-password":
+            password = _admin_password(args.password_stdin)
+            _require_change(db.set_admin_password(args.username, auth.hash_password(password)), args.username)
+            return f"admin:{args.username}", None, "ok"
+        case "admin-totp-reset":
+            secret = totp.new_secret()
+            _require_change(db.set_admin_totp(args.username, secret), args.username)
+            _print_totp(args.username, secret)
+            return f"admin:{args.username}", None, "ok"
         case "vm-assign":
             tenant_id = _tenant_id(db, args.tenant)
             # 他のテナントの範囲に置くと、作成の応答から存在が分かってしまう
