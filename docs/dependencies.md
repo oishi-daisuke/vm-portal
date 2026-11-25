@@ -37,6 +37,7 @@
 | boolean.py | 5.0 | 推移的依存 | 開発時 | BSD-2-Clause | 直接の依存が必要とする | #8 |
 | CacheControl | 0.14.4 | 推移的依存 | 開発時 | Apache-2.0 | 直接の依存が必要とする | #8 |
 | chardet | 7.7.0 | 推移的依存 | 開発時 | 0BSD | 直接の依存が必要とする | #8 |
+| colorama | 0.4.6 | 推移的依存 | 開発時（Windows） | BSD-3-Clause | pytest が Windows で必要とする | #44 |
 | charset-normalizer | 3.5.2 | 推移的依存 | 開発時 | MIT | 直接の依存が必要とする | #8 |
 | cyclonedx-bom | 7.6.0 | SBOM の生成 | 開発時 | Apache-2.0 | CycloneDX 形式を生成する | #8 |
 | cyclonedx-python-lib | 11.12.0 | 推移的依存 | 開発時 | Apache-2.0 | 直接の依存が必要とする | #8 |
@@ -85,7 +86,7 @@
 | playwright | 1.64.1 | ブラウザでの E2E | 開発時 | Apache-2.0 | 開発 PC の Edge を操作でき、ブラウザの追加導入が不要 | #11 |
 | pyee | 14.0.0 | 推移的依存 | 開発時 | MIT | 直接の依存が必要とする | #11 |
 
-種別は、実行時、開発時、同梱のいずれかです。一覧の照合は `scripts/check_dependencies.py` が CI で行います。
+種別は、実行時、開発時、開発時（Windows）、同梱のいずれかです。開発時（Windows）は Windows の開発 PC でだけ入る依存で、Linux の CI の SBOM には現れません。一覧の照合は `scripts/check_dependencies.py` が CI で行います。
 
 ロックファイルは本番と同じ Python で次のように生成します。`requirements.lock` を先に生成します。
 
@@ -93,6 +94,8 @@
 pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements.lock requirements.in
 pip-compile --generate-hashes --allow-unsafe --strip-extras --no-header -o requirements-dev.lock requirements-dev.in
 ```
+
+pip-compile は実行中の OS の依存しか出力しません。Windows だけで必要な依存は `requirements-dev-windows.lock` に手で固定し、ハッシュは PyPI の値を記録します。`requirements-dev.lock` を生成し直したら、そこに含まれる依存が求めるバージョンの範囲に、`requirements-dev-windows.lock` の固定が収まっているかを確かめます。
 
 ## 追加の基準
 
