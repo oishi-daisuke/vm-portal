@@ -2,7 +2,7 @@
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tenants (
@@ -108,6 +108,20 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS admins (
+  id INTEGER PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  totp_secret TEXT NOT NULL,
+  totp_last_step INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token_hash TEXT PRIMARY KEY,
+  admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
+  expires_at REAL NOT NULL,
+  last_seen REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY,
   at REAL NOT NULL,
@@ -166,6 +180,16 @@ BACKUP_DELETE = "backup.delete"
 RESTORING = "restoring"
 RESTORE_FAILED = "restore_failed"
 GIB = 1024**3
+
+
+@dataclass(frozen=True)
+class Admin:
+    id: int
+    username: str
+    password_hash: str = field(repr=False)
+    totp_secret: str = field(repr=False)
+    totp_last_step: int
+    enabled: bool
 
 
 @dataclass(frozen=True)
@@ -373,6 +397,101 @@ class Database:
 
     def delete_session(self, token_hash):
         self._execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    # 管理者。テナントの利用者とは別の表にし、利用者用の経路から参照しない
+    def add_admin(self, username, password_hash, totp_secret):
+        self._execute(
+            "INSERT INTO admins (username, password_hash, totp_secret) VALUES (?, ?, ?)",
+            (username, password_hash, totp_secret),
+        )
+
+    def _admin(self, where, value):
+        rows = self._execute(f"SELECT * FROM admins WHERE {where} = ?", (value,))
+        if not rows:
+            return None
+        row = rows[0]
+        return Admin(
+            id=row["id"], username=row["username"], password_hash=row["password_hash"],
+            totp_secret=row["totp_secret"], totp_last_step=row["totp_last_step"], enabled=bool(row["enabled"]),
+        )
+
+    def admin_by_name(self, username):
+        return self._admin("username", username)
+
+    def admins(self):
+        return [
+            dict(row) for row in self._execute("SELECT username, enabled FROM admins ORDER BY username")
+        ]
+
+    def use_totp_step(self, admin_id, step):
+        """使った区切りを記録する。同時のログインで同じコードが 2 回通らないよう、条件付きで更新する。"""
+        return self._change(
+            "UPDATE admins SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?", (step, admin_id, step)
+        ) == 1
+
+    def _change_admin(self, username, sql, params):
+        """管理者を変更し、その管理者のセッションをすべて切る。"""
+        conn = self._connect()
+        try:
+            with conn:
+                changed = conn.execute(sql, params).rowcount
+                conn.execute(
+                    "DELETE FROM admin_sessions WHERE admin_id = (SELECT id FROM admins WHERE username = ?)",
+                    (username,),
+                )
+                return changed
+        finally:
+            conn.close()
+
+    def set_admin_enabled(self, username, enabled):
+        return self._change_admin(
+            username, "UPDATE admins SET enabled = ? WHERE username = ?", (int(enabled), username)
+        )
+
+    def set_admin_password(self, username, password_hash):
+        return self._change_admin(
+            username, "UPDATE admins SET password_hash = ? WHERE username = ?", (password_hash, username)
+        )
+
+    def set_admin_totp(self, username, totp_secret):
+        return self._change_admin(
+            username,
+            "UPDATE admins SET totp_secret = ?, totp_last_step = 0 WHERE username = ?",
+            (totp_secret, username),
+        )
+
+    def delete_admin(self, username):
+        return self._change("DELETE FROM admins WHERE username = ?", (username,))
+
+    def add_admin_session(self, token_hash, admin_id, expires_at, now):
+        self._execute("DELETE FROM admin_sessions WHERE expires_at < ?", (now,))
+        self._execute(
+            "INSERT INTO admin_sessions (token_hash, admin_id, expires_at, last_seen) VALUES (?, ?, ?, ?)",
+            (token_hash, admin_id, expires_at, now),
+        )
+
+    def touch_admin_session(self, token_hash, now, idle_seconds):
+        """有効なセッションなら最後の操作の時刻を更新し、管理者を返す。期限切れと放置は削除する。"""
+        conn = self._connect()
+        try:
+            with conn:
+                touched = conn.execute(
+                    "UPDATE admin_sessions SET last_seen = ? WHERE token_hash = ? AND expires_at > ? AND last_seen > ?",
+                    (now, token_hash, now, now - idle_seconds),
+                ).rowcount
+                if not touched:
+                    conn.execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
+                    return None
+                row = conn.execute(
+                    "SELECT admin_id FROM admin_sessions WHERE token_hash = ?", (token_hash,)
+                ).fetchone()
+        finally:
+            conn.close()
+        admin = self._admin("id", row["admin_id"])
+        return admin if admin is not None and admin.enabled else None
+
+    def delete_admin_session(self, token_hash):
+        self._execute("DELETE FROM admin_sessions WHERE token_hash = ?", (token_hash,))
 
     # 所有権
     def assign_vm(self, vmid, tenant_id, vm_uuid, memory_mb=0, disk_gb=0):

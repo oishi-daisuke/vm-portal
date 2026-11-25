@@ -21,7 +21,8 @@ from starlette.exceptions import HTTPException
 from websockets.exceptions import ConnectionClosed
 
 from . import auth
-from .config import Settings
+from .admin_api import create_admin_app
+from .config import ADMIN_GUI_SAME_ORIGIN, Settings
 from .console import (
     HANDSHAKE_SECONDS,
     ByteStream,
@@ -57,6 +58,7 @@ CONSOLE_PATH = "/ws/console/"
 PUBLIC = "public"  # 認証なしで呼べる経路
 SESSION = "session"  # ログインだけを要求する経路
 STATIC_DIR = Path(__file__).parent / "static"
+ADMIN_PREFIX = "/admin"
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 MAX_BODY_BYTES = 16 * 1024
 ABSENT_CHECKS = 3
@@ -924,6 +926,35 @@ async def _check_endpoints(client, ha_client, minimum):
         ha_client.keep_endpoints(usable)
 
 
+def install_error_handlers(app, settings):
+    """応答に入力や内部の情報を含めないよう、エラーを固定の形にする。管理者用のアプリでも使う。"""
+    @app.exception_handler(HTTPException)
+    async def http_error(_request, error):
+        code = error.detail if isinstance(error, ApiError) else "not_found" if error.status_code == 404 else "invalid_request"
+        return JSONResponse({"error": code}, status_code=error.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_request, _error):
+        # FastAPI の既定は入力を応答に含めるため、固定の応答に置き換える。
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+
+    @app.exception_handler(PveError)
+    async def pve_error(_request, _error):
+        return JSONResponse({"error": "upstream_unavailable"}, status_code=502)
+
+    @app.exception_handler(sqlite3.Error)
+    async def database_error(_request, _error):
+        return JSONResponse({"error": "unavailable"}, status_code=503)
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(_request, _error):
+        # ミドルウェアの外で応答するため、ここでもヘッダーを付ける
+        response = JSONResponse({"error": "internal_error"}, status_code=500)
+        response.headers["Cache-Control"] = "no-store"
+        _security_headers(response, settings)
+        return response
+
+
 def create_app(settings=None, pve=None, db=None, pve_ha=None):
     settings = settings or Settings.from_env()
     matrix = load_matrix(settings.matrix_file)
@@ -976,37 +1007,16 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
             response = JSONResponse({"error": "forbidden"}, status_code=403)
         else:
             response = await call_next(request)
-        if request.url.path.startswith("/api/"):
+        if request.url.path.startswith(("/api/", f"{ADMIN_PREFIX}/api/")):
             response.headers["Cache-Control"] = "no-store"
         _security_headers(response, settings)
         return response
 
-    @app.exception_handler(HTTPException)
-    async def http_error(_request, error):
-        code = error.detail if isinstance(error, ApiError) else "not_found" if error.status_code == 404 else "invalid_request"
-        return JSONResponse({"error": code}, status_code=error.status_code)
+    install_error_handlers(app, settings)
 
-    @app.exception_handler(RequestValidationError)
-    async def validation_error(_request, _error):
-        # FastAPI の既定は入力を応答に含めるため、固定の応答に置き換える。
-        return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-    @app.exception_handler(PveError)
-    async def pve_error(_request, _error):
-        return JSONResponse({"error": "upstream_unavailable"}, status_code=502)
-
-    @app.exception_handler(sqlite3.Error)
-    async def database_error(_request, _error):
-        return JSONResponse({"error": "unavailable"}, status_code=503)
-
-    @app.exception_handler(Exception)
-    async def unexpected_error(_request, _error):
-        # ミドルウェアの外で応答するため、ここでもヘッダーを付ける
-        response = JSONResponse({"error": "internal_error"}, status_code=500)
-        response.headers["Cache-Control"] = "no-store"
-        _security_headers(response, settings)
-        return response
-
+    if settings.admin_gui == ADMIN_GUI_SAME_ORIGIN:
+        # 静的ファイルより先に置く。off のときは経路を作らず、/admin 以下は 404 になる
+        app.mount(ADMIN_PREFIX, create_admin_app(app.state), name="admin")
     if STATIC_DIR.is_dir():
         app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
     return app

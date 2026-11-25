@@ -30,6 +30,14 @@ limit_hours() {
 SESSION_HOURS=$(limit_hours PORTAL_SESSION_HOURS)
 CONSOLE_HOURS=$(limit_hours PORTAL_CONSOLE_HOURS)
 
+# 管理者用の GUI の公開方法。空なら off（出さない）
+ADMIN_GUI=$(value PORTAL_ADMIN_GUI || true)
+ADMIN_GUI=${ADMIN_GUI:-off}
+if ! [[ $ADMIN_GUI =~ ^(off|same-origin)$ ]]; then
+  echo "PORTAL_ADMIN_GUI は off、same-origin のどれかにしてください" >&2
+  exit 1
+fi
+
 if [ -n "$(git status --porcelain)" ]; then
   echo "コミットしていない変更があります" >&2
   exit 1
@@ -80,6 +88,7 @@ REMOTE
   echo "PORTAL_TRUSTED_PROXIES=$(value PORTAL_TRUSTED_PROXIES | tr -d '[:space:]')"
   echo "PORTAL_SESSION_HOURS=$SESSION_HOURS"
   echo "PORTAL_CONSOLE_HOURS=$CONSOLE_HOURS"
+  echo "PORTAL_ADMIN_GUI=$ADMIN_GUI"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
   echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"
