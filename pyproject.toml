@@ -2,7 +2,7 @@
 name = "vm-portal"
 version = "0.4.0"
 requires-python = ">=3.12"
-license = "MIT"
+license = "MIT-0"
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
