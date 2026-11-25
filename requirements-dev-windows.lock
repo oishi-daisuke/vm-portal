@@ -1,0 +1,7 @@
+# Windows の開発 PC で使う。pip-compile は実行中の OS の依存しか出力しないため、
+# Windows だけで必要な依存をここに手で固定する。requirements-dev.lock は生成したまま変更しない。
+-r requirements-dev.lock
+colorama==0.4.6 ; sys_platform == "win32" \
+    --hash=sha256:08695f5cb7ed6e0531a20572697297273c47b8cae5a63ffc6d6ed5c201be6e44 \
+    --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+    # via pytest

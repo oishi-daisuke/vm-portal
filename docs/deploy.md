@@ -178,6 +178,14 @@ sudo vm-portal-admin network-allow vlan100 --tenant テナント名
 
 開発 PC から検証環境へ実行します。E2E は開発 PC の Edge を使い、テスト用の VM ID の範囲に VM を作って片付けます。
 
+Windows の開発 PC では、`requirements-dev-windows.lock` から導入します。`requirements-dev.lock` は Linux で生成するため、Windows だけで必要な `colorama` が入っていません。
+
+```sh
+python -m venv .venv
+.venv\Scripts\python -m pip install --require-hashes -r requirements.lock
+.venv\Scripts\python -m pip install --require-hashes -r requirements-dev-windows.lock
+```
+
 ```sh
 python -m pytest
 python -m pytest tests/contract
