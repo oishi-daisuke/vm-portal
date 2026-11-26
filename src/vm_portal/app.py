@@ -21,8 +21,8 @@ from starlette.exceptions import HTTPException
 from websockets.exceptions import ConnectionClosed
 
 from . import auth
-from .admin_api import create_admin_app
-from .config import ADMIN_GUI_SAME_ORIGIN, Settings
+from .admin_api import create_admin_app, create_admin_site
+from .config import ADMIN_GUI_SAME_ORIGIN, ADMIN_GUI_SEPARATE, Settings
 from .console import (
     HANDSHAKE_SECONDS,
     ByteStream,
@@ -898,8 +898,8 @@ async def _check_ha_token(state, highest):
         logger.warning("portal-ha トークンの権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
-def _security_headers(response, settings):
-    websocket_origin = settings.origin.replace("https://", "wss://", 1)
+def _security_headers(response, origin):
+    websocket_origin = origin.replace("https://", "wss://", 1)
     response.headers["Content-Security-Policy"] = (
         f"default-src 'self'; connect-src 'self' {websocket_origin}; img-src 'self' data:; "
         "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -926,7 +926,7 @@ async def _check_endpoints(client, ha_client, minimum):
         ha_client.keep_endpoints(usable)
 
 
-def install_error_handlers(app, settings):
+def install_error_handlers(app, origin):
     """応答に入力や内部の情報を含めないよう、エラーを固定の形にする。管理者用のアプリでも使う。"""
     @app.exception_handler(HTTPException)
     async def http_error(_request, error):
@@ -951,7 +951,7 @@ def install_error_handlers(app, settings):
         # ミドルウェアの外で応答するため、ここでもヘッダーを付ける
         response = JSONResponse({"error": "internal_error"}, status_code=500)
         response.headers["Cache-Control"] = "no-store"
-        _security_headers(response, settings)
+        _security_headers(response, origin)
         return response
 
 
@@ -1009,14 +1009,17 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
             response = await call_next(request)
         if request.url.path.startswith(("/api/", f"{ADMIN_PREFIX}/api/")):
             response.headers["Cache-Control"] = "no-store"
-        _security_headers(response, settings)
+        _security_headers(response, settings.origin)
         return response
 
-    install_error_handlers(app, settings)
+    install_error_handlers(app, settings.origin)
 
     if settings.admin_gui == ADMIN_GUI_SAME_ORIGIN:
-        # 静的ファイルより先に置く。off のときは経路を作らず、/admin 以下は 404 になる
-        app.mount(ADMIN_PREFIX, create_admin_app(app.state), name="admin")
+        # 静的ファイルより先に置く。off と separate-listener のときは経路を作らず、/admin 以下は存在しない経路と同じになる
+        app.mount(ADMIN_PREFIX, create_admin_app(app.state, settings.origin), name="admin")
+    elif settings.admin_gui == ADMIN_GUI_SEPARATE:
+        # 別のポートで待ち受けるアプリ。__main__.py が起動する
+        app.state.admin_site = create_admin_site(app.state)
     if STATIC_DIR.is_dir():
         app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
     return app

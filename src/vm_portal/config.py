@@ -33,7 +33,7 @@ def _origin_host(host):
     return host
 
 
-def _origin(value):
+def _origin(value, name="PORTAL_ORIGIN"):
     """ブラウザが送る Origin と同じ形にする。違うと変更操作がすべて 403 になる。値は CSP にも出力する。"""
     try:
         parts = urlsplit(value)
@@ -44,7 +44,7 @@ def _origin(value):
             raise ValueError(value)
         host, port = _origin_host(parts.hostname or ""), parts.port
     except ValueError:
-        raise ConfigError("PORTAL_ORIGIN は https://ホスト[:ポート] の形式にしてください") from None
+        raise ConfigError(f"{name} は https://ホスト[:ポート] の形式にしてください") from None
     return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
 
 
@@ -116,15 +116,87 @@ def _limit_hours(env, name):
 
 ADMIN_GUI_OFF = "off"
 ADMIN_GUI_SAME_ORIGIN = "same-origin"
-ADMIN_GUI_VALUES = (ADMIN_GUI_OFF, ADMIN_GUI_SAME_ORIGIN)
+ADMIN_GUI_SEPARATE = "separate-listener"
+ADMIN_GUI_VALUES = (ADMIN_GUI_OFF, ADMIN_GUI_SAME_ORIGIN, ADMIN_GUI_SEPARATE)
+# 利用者用のポート。deploy/vm-portal.nft と __main__.py と同じ値にする
+PORTAL_PORT = 8443
+# サービスは特権を持たずに動くので、1024 未満のポートでは待ち受けられない
+ADMIN_LISTEN = re.compile(r"(?P<host>[0-9.]+|\[[0-9A-Fa-f:.]+\]):(?P<port>[0-9]{4,5})")
+ADMIN_PORT_MIN = 1024
 
 
-def _admin_gui(env):
-    # 値はシェルで読む portal.env にも入る
+def _admin_listen(value):
+    match = ADMIN_LISTEN.fullmatch(value)
+    try:
+        if not match:
+            raise ValueError(value)
+        host = ipaddress.ip_address(match["host"].strip("[]"))
+        # IPv6 だけを角括弧で囲む
+        if (host.version == 6) != match["host"].startswith("[") or (host.version == 6 and host.ipv4_mapped):
+            raise ValueError(value)
+        port = int(match["port"])
+        if not ADMIN_PORT_MIN <= port <= 65535 or port == PORTAL_PORT:
+            raise ValueError(value)
+    except ValueError:
+        raise ConfigError(
+            "PORTAL_ADMIN_LISTEN は IP アドレス:ポート（IPv6 は [アドレス]:ポート）で指定してください。"
+            f"ポートは {ADMIN_PORT_MIN} から 65535 で、{PORTAL_PORT} 以外にしてください"
+        ) from None
+    return str(host), port
+
+
+def _admin_network(item):
+    # nftables の入力とシェルで読む portal.env に入るので、スコープ ID と空白を入れない
+    if "%" in item or re.search(r"\s", item):
+        raise ValueError(item)
+    network = ipaddress.ip_network(item)
+    if network.version == 6 and network.subnet_of(IPV4_MAPPED):
+        raise ValueError(item)
+    return network
+
+
+def parse_admin_sources(value):
+    """管理者用のポートに接続を許す送信元を読む。空は許さない。"""
+    try:
+        networks = [_admin_network(item) for item in value.strip().split(",") if item]
+    except ValueError:
+        networks = []
+    if not networks:
+        raise ConfigError(
+            "PORTAL_ADMIN_ALLOWED_SOURCES は IP アドレスか CIDR を空白なしのカンマで区切って指定してください"
+        )
+    # 重なる範囲があると nftables が拒否するので、まとめる
+    return tuple(
+        str(network)
+        for version in (4, 6)
+        for network in ipaddress.collapse_addresses(n for n in networks if n.version == version)
+    )
+
+
+def parse_admin_gui(env):
+    """管理者用の GUI の設定を読む。値はシェルで読む portal.env にも入る。
+
+    separate-listener のときだけ、待ち受けるアドレス、送信元、Origin を読む。どれかがなければ起動しない。
+    """
     value = env.get("PORTAL_ADMIN_GUI", "").strip() or ADMIN_GUI_OFF
     if value not in ADMIN_GUI_VALUES:
         raise ConfigError("PORTAL_ADMIN_GUI は " + "、".join(ADMIN_GUI_VALUES) + " のどれかにしてください")
-    return value
+    if value != ADMIN_GUI_SEPARATE:
+        return {"admin_gui": value}
+    missing = [
+        name for name in ("PORTAL_ADMIN_LISTEN", "PORTAL_ADMIN_ALLOWED_SOURCES", "PORTAL_ADMIN_ORIGIN")
+        if not env.get(name, "").strip()
+    ]
+    if missing:
+        raise ConfigError(f"PORTAL_ADMIN_GUI が {ADMIN_GUI_SEPARATE} のときは、{'、'.join(missing)} を指定してください")
+    host, port = _admin_listen(env["PORTAL_ADMIN_LISTEN"].strip())
+    return {
+        "admin_gui": value,
+        "admin_listen_host": host,
+        "admin_listen_port": port,
+        "admin_allowed_sources": parse_admin_sources(env["PORTAL_ADMIN_ALLOWED_SOURCES"]),
+        "admin_origin": _origin(env["PORTAL_ADMIN_ORIGIN"].strip(), "PORTAL_ADMIN_ORIGIN"),
+    }
 
 
 @dataclass(frozen=True)
@@ -152,16 +224,26 @@ class Settings:
     pve_ha_token_secret: str = field(default="", repr=False)
     trusted_proxies: tuple[str, ...] = ()
     admin_gui: str = ADMIN_GUI_OFF
+    # separate-listener のときだけ使う
+    admin_listen_host: str = ""
+    admin_listen_port: int = 0
+    admin_allowed_sources: tuple[str, ...] = ()
+    admin_origin: str = ""
 
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
+        origin = _origin(_required(env, "PORTAL_ORIGIN"))
+        admin = parse_admin_gui(env)
+        # Origin が同じだと、利用者用の画面のスクリプトから管理者用の API を呼べる
+        if admin.get("admin_origin") == origin:
+            raise ConfigError("PORTAL_ADMIN_ORIGIN は PORTAL_ORIGIN と別の値にしてください")
         return cls(
             pve_api_urls=parse_api_urls(_required(env, "PVE_API_URL")),
             pve_token_id=_required(env, "PVE_TOKEN_ID"),
             pve_token_secret=_required(env, "PVE_TOKEN_SECRET"),
             pve_ca_file=_required(env, "PVE_CA_FILE"),
-            origin=_origin(_required(env, "PORTAL_ORIGIN")),
+            origin=origin,
             db_path=_required(env, "PORTAL_DB"),
             matrix_file=env.get("PORTAL_MATRIX_FILE") or cls.matrix_file,
             session_hours=_limit_hours(env, "PORTAL_SESSION_HOURS"),
@@ -172,5 +254,5 @@ class Settings:
             pve_ha_token_id=env.get("PVE_HA_TOKEN_ID", "").strip(),
             pve_ha_token_secret=env.get("PVE_HA_TOKEN_SECRET", "").strip(),
             trusted_proxies=parse_trusted_proxies(env.get("PORTAL_TRUSTED_PROXIES", "")),
-            admin_gui=_admin_gui(env),
+            **admin,
         )
