@@ -142,7 +142,7 @@ def test_bad_listen_address_is_refused(value):
 @pytest.mark.parametrize("value,expected", [
     ("192.0.2.7", ("192.0.2.7/32",)),
     ("192.0.2.0/25,192.0.2.128/25,", ("192.0.2.0/24",)),
-    ("2001:db8::/64,10.0.0.0/8", ("10.0.0.0/8", "2001:db8::/64")),
+    ("2001:db8::/64,203.0.113.0/24", ("203.0.113.0/24", "2001:db8::/64")),
 ])
 def test_allowed_sources_are_normalized(value, expected):
     settings = Settings.from_env({**SEPARATE_ENV, "PORTAL_ADMIN_ALLOWED_SOURCES": value})
