@@ -59,6 +59,7 @@ def create_admin_app(portal_state, origin):
 
     origin は、エラーの応答のセキュリティヘッダーに使う。Origin の検証は、このアプリを置く側で行う。
     """
+    from . import admin_routes
     from .app import ApiError, StrictModel, client_ip, install_error_handlers
 
     class AdminLoginRequest(StrictModel):
@@ -126,6 +127,8 @@ def create_admin_app(portal_state, origin):
     def me(admin=Depends(current_admin)):
         return {"username": admin.username}
 
+    # テナント、利用者、VM の割り当ての操作。権限マトリクスで承認された操作だけが動く
+    admin_routes.install(app, portal_state)
     return app
 
 

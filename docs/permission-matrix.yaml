@@ -10,6 +10,8 @@ status:
   step1: approved
   step2: approved
   step3: approved
+  # 管理者用の GUI の操作（admin_operations）。2026-11-27 に所有者が承認（Issue #46）
+  admin: approved
 pve_minimum: "9.2"
 schema_reference: "api-viewer/apidoc.js (pve-manager 9.2.3, pve-docs 9.2.13)"
 
@@ -363,6 +365,156 @@ capabilities:
     allowed_values: {affinity: [positive, negative]}
     deny_params: [comment, disable, digest, delete, order, nodes, strict]
     note: resources は同じテナントのポータルで作成した HA 有効な VM のみ。ルール ID はポータルが採番する。矛盾するルールが PVE で無効にならないよう、1 台の VM が入れるルールは 1 つまでとする。
+
+# 管理者用の GUI の操作（REQ-018）。テナントの利用者のロールには割り当てない。
+# 管理者は全テナントを扱う。ただし、内部の名前（ノード、ストレージ、プール、ブリッジ、UPID、トークン）は返さない。
+# どの操作も、監査ログに「経路 gui、管理者の名前、送信元」を記録する。読み取りの操作は記録しない。
+admin_operations:
+  admin.tenant.list:
+    requirements: [REQ-018]
+    cli: tenant-list
+    token: none
+    api: []
+    evidence: portal-only
+    expose: [テナント名, モード, VM ID の範囲, クォータ（VM 数、メモリ、ディスク、バックアップ）, 利用者の数, VM の数]
+  admin.tenant.add:
+    requirements: [REQ-018]
+    cli: tenant-add
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [name]
+  admin.tenant.delete:
+    requirements: [REQ-018]
+    cli: tenant-delete
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [name, confirm_name]
+    note: 確認のために、テナント名を入力し直させる。利用者や VM が残っていれば、CLI と同じく拒否する。
+  admin.tenant.mode:
+    requirements: [REQ-018, REQ-009, REQ-015]
+    cli: tenant-mode --tenant
+    token: portal-vm, portal-ha
+    api:
+      - {method: GET, path: "/access/permissions", params: {path: /}}
+      - {method: GET, path: "/access/permissions", params: {path: "/vms/{vmid}"}}
+    pve_privileges: []
+    evidence: contract-test
+    user_input: [tenant, mode]
+    allowed_values: {mode: 承認済みのステップ}
+    expose: [変更後のモード, 足りない権限の名前]
+    hide: [トークン ID, ACL のパス]
+    note: >-
+      モードを上げるときは、CLI と同じく、トークンの権限（VM ごとの ACL を含む）と portal-ha の権限を確かめてから受け付ける。
+      呼ぶ API は portal_internal の token.permissions と同じ。全テナントを一度に変える --all は GUI に置かない。
+  admin.tenant.range:
+    requirements: [REQ-018]
+    cli: tenant-range
+    token: portal-vm
+    api:
+      - {method: GET, path: "/access/permissions", params: {path: /}}
+      - {method: GET, path: "/cluster/resources", params: {type: vm}}
+    pve_privileges: [VM.Audit]
+    evidence: schema
+    user_input: [tenant, vmid_min, vmid_max]
+    expose: [範囲内にある他の VM の VM ID]
+    hide: [node, name, pool, status]
+    note: CLI と同じく、他のテナントの範囲との重なりと、範囲内のテナント外の VM を拒否する。
+  admin.tenant.quota:
+    requirements: [REQ-018]
+    cli: tenant-quota
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [tenant, vms, memory_mb, disk_gb, backup_gb]
+  admin.user.list:
+    requirements: [REQ-018]
+    cli: なし（GUI で利用者を選ぶために加える）
+    token: none
+    api: []
+    evidence: portal-only
+    expose: [利用者名, テナント名, ロール, 有効か, デスクトップの割り当ての有無]
+    hide: [パスワードのハッシュ, セッション, 割り当てた VM の VM ID]
+  admin.user.add:
+    requirements: [REQ-018]
+    cli: user-add
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [username, tenant, roles, password]
+    allowed_values: {roles: マトリクスの roles}
+    note: パスワードは CLI と同じく 12 文字以上。応答と監査ログにパスワードを含めない。
+  admin.user.roles:
+    requirements: [REQ-018]
+    cli: user-roles
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [username, roles]
+    allowed_values: {roles: マトリクスの roles}
+  admin.user.enabled:
+    requirements: [REQ-018]
+    cli: user-disable, user-enable
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [username, enabled]
+    note: 無効にすると、その利用者のセッションをすべて切る（CLI と同じ）。
+  admin.user.delete:
+    requirements: [REQ-018]
+    cli: user-delete
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [username, confirm_name]
+    note: 確認のために、利用者名を入力し直させる。
+  admin.user.password:
+    requirements: [REQ-018]
+    cli: なし（同じ PR で CLI に user-password を加える）
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [username, password]
+    note: 12 文字以上。変更すると、その利用者のセッションをすべて切る。応答と監査ログにパスワードを含めない。
+  admin.vm.list:
+    requirements: [REQ-018]
+    cli: なし（GUI で割り当てを外す VM を選ぶために加える）
+    token: none
+    api: []
+    evidence: portal-only
+    expose: [vmid, テナント名, 作成か割り当てか, 処理中かどうか]
+    hide: [node, storage, VM の固有値, PVE の VM 名]
+  admin.vm.assign:
+    requirements: [REQ-018]
+    cli: vm-assign
+    token: portal-vm
+    api:
+      - {method: GET, path: "/access/permissions", params: {path: /}}
+      - {method: GET, path: "/access/permissions", params: {path: "/vms/{vmid}"}}
+      - {method: GET, path: "/cluster/resources", params: {type: vm}}
+      - {method: GET, path: "/nodes/{node}/qemu/{vmid}/config"}
+    pve_privileges: [VM.Audit]
+    evidence: schema
+    user_input: [vmid, tenant]
+    expose: [vmid, テナント名, 足りない権限の名前]
+    hide: [node, config, 固有値（smbios1 の uuid）, タグ]
+    note: CLI と同じく、他のテナントの範囲、VM の ACL、基盤用のタグ、固有値の有無を確かめる。
+  admin.vm.unassign:
+    requirements: [REQ-018]
+    cli: vm-unassign
+    token: none
+    api: []
+    evidence: portal-only
+    user_input: [vmid]
+
+# 管理者用の GUI に置かない操作（CLI だけで行う）
+admin_cli_only:
+  - admin-add、admin-delete、admin-disable、admin-enable、admin-password、admin-totp-reset、admin-list
+  - tenant-mode --all
+  - network-add、network-delete、network-allow、network-deny、iso-add、iso-delete（内部の名前を扱う）
+  - vm-operation-clear、vm-restore-clear、vm-rule-clear、backup-purge（復旧用）
+  - token-privileges、desktop-bind、desktop-unbind
 
 # 基盤側で管理者が設定する（ポータルからは変更しない）
 admin_only:
