@@ -33,9 +33,31 @@ CONSOLE_HOURS=$(limit_hours PORTAL_CONSOLE_HOURS)
 # 管理者用の GUI の公開方法。空なら off（出さない）
 ADMIN_GUI=$(value PORTAL_ADMIN_GUI || true)
 ADMIN_GUI=${ADMIN_GUI:-off}
-if ! [[ $ADMIN_GUI =~ ^(off|same-origin)$ ]]; then
-  echo "PORTAL_ADMIN_GUI は off、same-origin のどれかにしてください" >&2
+if ! [[ $ADMIN_GUI =~ ^(off|same-origin|separate-listener)$ ]]; then
+  echo "PORTAL_ADMIN_GUI は off、same-origin、separate-listener のどれかにしてください" >&2
   exit 1
+fi
+# separate-listener のときだけ、待ち受けるアドレス、送信元、Origin を書く。
+# ここで見るのは形だけで、アドレスとポートの正しさは config.py の parse_admin_gui が見る
+ADMIN_LISTEN=
+ADMIN_SOURCES=
+ADMIN_ORIGIN=
+if [ "$ADMIN_GUI" = separate-listener ]; then
+  ADMIN_LISTEN=$(value PORTAL_ADMIN_LISTEN || true)
+  ADMIN_SOURCES=$(value PORTAL_ADMIN_ALLOWED_SOURCES | tr -d '[:space:]' || true)
+  ADMIN_ORIGIN=$(value PORTAL_ADMIN_ORIGIN || true)
+  if ! [[ $ADMIN_LISTEN =~ ^([0-9.]+|\[[0-9A-Fa-f:.]+\]):[0-9]{4,5}$ ]]; then
+    echo "PORTAL_ADMIN_GUI が separate-listener のときは、PORTAL_ADMIN_LISTEN を IP アドレス:ポートで指定してください" >&2
+    exit 1
+  fi
+  if ! [[ $ADMIN_SOURCES =~ ^[0-9A-Fa-f:./]+(,[0-9A-Fa-f:./]+)*$ ]]; then
+    echo "PORTAL_ADMIN_GUI が separate-listener のときは、PORTAL_ADMIN_ALLOWED_SOURCES を CIDR のカンマ区切りで指定してください" >&2
+    exit 1
+  fi
+  if [ -n "$ADMIN_ORIGIN" ] && ! [[ $ADMIN_ORIGIN =~ ^https://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$ ]]; then
+    echo "PORTAL_ADMIN_ORIGIN は https://ホスト[:ポート] の形式にしてください" >&2
+    exit 1
+  fi
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -50,6 +72,9 @@ TARGET=$(value PORTAL_SSH_TARGET)
 HOST=${TARGET#*@}
 ORIGIN=$(value PORTAL_ORIGIN || true)
 ORIGIN=${ORIGIN:-https://$HOST:8443}
+if [ "$ADMIN_GUI" = separate-listener ]; then
+  ADMIN_ORIGIN=${ADMIN_ORIGIN:-https://$HOST:${ADMIN_LISTEN##*:}}
+fi
 REVISION=$(git rev-parse --short HEAD)
 SSH=(ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new)
 
@@ -89,6 +114,9 @@ REMOTE
   echo "PORTAL_SESSION_HOURS=$SESSION_HOURS"
   echo "PORTAL_CONSOLE_HOURS=$CONSOLE_HOURS"
   echo "PORTAL_ADMIN_GUI=$ADMIN_GUI"
+  echo "PORTAL_ADMIN_LISTEN=$ADMIN_LISTEN"
+  echo "PORTAL_ADMIN_ALLOWED_SOURCES=$ADMIN_SOURCES"
+  echo "PORTAL_ADMIN_ORIGIN=$ADMIN_ORIGIN"
   echo "PORTAL_DB=/var/lib/vm-portal/portal.sqlite3"
   echo "PORTAL_TLS_CERT=/etc/vm-portal/tls.crt"
   echo "PORTAL_TLS_KEY=/etc/vm-portal/tls.key"
@@ -98,7 +126,7 @@ REMOTE
 git -c core.autocrlf=false archive --format=tar HEAD src docs/permission-matrix.yaml requirements.lock deploy \
   | "${SSH[@]}" "$TARGET" "sudo rm -rf /opt/vm-portal/releases/$REVISION && sudo install -d /opt/vm-portal/releases/$REVISION && sudo tar -x -C /opt/vm-portal/releases/$REVISION"
 
-"${SSH[@]}" "$TARGET" "REVISION='$REVISION' bash -s" <<'REMOTE'
+"${SSH[@]}" "$TARGET" "REVISION='$REVISION' ADMIN_PORT='${ADMIN_LISTEN##*:}' bash -s" <<'REMOTE'
 set -euo pipefail
 RELEASE="/opt/vm-portal/releases/$REVISION"
 sudo test -x /opt/vm-portal/venv/bin/python || sudo python3 -m venv /opt/vm-portal/venv
@@ -111,7 +139,11 @@ sudo systemctl enable -q vm-portal
 sudo systemctl restart vm-portal
 for _ in $(seq 1 30); do
   code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/api/me || true)
-  [ "$code" = 401 ] && { echo "デプロイしました: $REVISION"; exit 0; }
+  # separate-listener のときは、管理者用のポートで待ち受けていることも確かめる
+  if [ "$code" = 401 ] && { [ -z "$ADMIN_PORT" ] || ss -Hltn "sport = :$ADMIN_PORT" | grep -q .; }; then
+    echo "デプロイしました: $REVISION"
+    exit 0
+  fi
   sleep 2
 done
 sudo journalctl -u vm-portal -n 30 --no-pager >&2

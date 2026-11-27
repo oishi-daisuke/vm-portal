@@ -1,8 +1,10 @@
 """管理者用の API。利用者用とは別のアプリにし、アカウント、セッション、Cookie、ログインの制限を分ける。
 
 PORTAL_ADMIN_GUI が off のときは作らない。same-origin のときは利用者用のアプリの /admin に置く。
+separate-listener のときは、別のポートで待ち受けるアプリの /admin に置き、送信元と Origin をそのアプリで確かめる。
 """
 import asyncio
+import ipaddress
 import time
 from typing import Annotated
 
@@ -52,8 +54,11 @@ def current_admin(request: Request):
     return admin
 
 
-def create_admin_app(portal_state):
-    """利用者用のアプリと DB、設定、パスワードの検証用のスレッドを共有する管理者用のアプリを作る。"""
+def create_admin_app(portal_state, origin):
+    """利用者用のアプリと DB、設定、パスワードの検証用のスレッドを共有する管理者用のアプリを作る。
+
+    origin は、エラーの応答のセキュリティヘッダーに使う。Origin の検証は、このアプリを置く側で行う。
+    """
     from .app import ApiError, StrictModel, client_ip, install_error_handlers
 
     class AdminLoginRequest(StrictModel):
@@ -67,7 +72,7 @@ def create_admin_app(portal_state):
     app.state.password_pool = portal_state.password_pool
     # 利用者のログインの失敗で管理者がロックされないよう、別に数える
     app.state.login_guard = auth.LoginGuard()
-    install_error_handlers(app, portal_state.settings)
+    install_error_handlers(app, origin)
 
     @app.post("/api/login")
     async def login(body: AdminLoginRequest, request: Request):
@@ -122,3 +127,43 @@ def create_admin_app(portal_state):
         return {"username": admin.username}
 
     return app
+
+
+def allowed_source(ip, networks):
+    """送信元が許可した範囲にあるか。アドレスが分からない接続は許さない。"""
+    if ip is None:
+        return False
+    address = ipaddress.ip_address(ip)
+    return any(address in network for network in networks)
+
+
+def create_admin_site(portal_state):
+    """separate-listener で、利用者用とは別のポートで待ち受けるアプリを作る。
+
+    経路は same-origin と同じ /admin 以下に置く。転送ヘッダーは信頼せず、接続元のアドレスで送信元を確かめる。
+    nftables でも同じ範囲に絞るが、規則が読み込まれていなくても、ここで拒否する。
+    """
+    from .app import ADMIN_PREFIX, MUTATING, BodyLimit, _security_headers, client_ip, install_error_handlers
+
+    settings = portal_state.settings
+    origin = settings.admin_origin
+    networks = tuple(ipaddress.ip_network(network) for network in settings.admin_allowed_sources)
+    site = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    site.add_middleware(BodyLimit)
+
+    @site.middleware("http")
+    async def protect(request: Request, call_next):
+        if not allowed_source(client_ip(request), networks):
+            response = JSONResponse({"error": "forbidden"}, status_code=403)
+        elif request.method in MUTATING and request.headers.get("origin") != origin:
+            response = JSONResponse({"error": "forbidden"}, status_code=403)
+        else:
+            response = await call_next(request)
+        if request.url.path.startswith(f"{ADMIN_PREFIX}/api/"):
+            response.headers["Cache-Control"] = "no-store"
+        _security_headers(response, origin)
+        return response
+
+    install_error_handlers(site, origin)
+    site.mount(ADMIN_PREFIX, create_admin_app(portal_state, origin), name="admin")
+    return site
