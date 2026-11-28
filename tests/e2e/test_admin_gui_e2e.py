@@ -118,7 +118,9 @@ def test_admin_gui_flow(browser, deployed, admin_secret, origin, internal_words)
                 pass
 
     page.on("response", on_response)
-    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    # わざと起こす 401 と 400 は、ブラウザが「Failed to load resource」として記録する。それ以外のエラーを拾う
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" and not m.text.startswith(
+        "Failed to load resource: the server responded with a status of 4") else None)
     page.on("pageerror", lambda e: errors.append(str(e)))
     user_clients = []
     try:
@@ -140,19 +142,19 @@ def test_admin_gui_flow(browser, deployed, admin_secret, origin, internal_words)
         expect(page.locator("#tenants")).to_be_visible()
         expect(page.locator("#who")).to_have_text(ADMIN)
 
-        # テナントを追加し、モードを 0 から 1 に上げる。PVE のトークンの権限の確認を通る
+        # テナントを追加し（新しいテナントはモード 1）、モードを 2 に上げる。PVE のトークンの権限の確認を通る
         page.get_by_role("button", name="テナントを追加").click()
         dialog(page).get_by_label("テナント名").fill(TENANT)
         submit(page, "追加")
         row = page.locator(f'tr[data-tenant="{TENANT}"]')
         expect(row).to_be_visible()
-        expect(row.locator("td").nth(1)).to_have_text("0")
+        expect(row.locator("td").nth(1)).to_have_text("1")
 
         open_row_action(page, "tenant", TENANT, "モード")
-        dialog(page).get_by_label("モード").select_option("1")
+        dialog(page).get_by_label("モード").select_option("2")
         submit(page, "変更")
         expect(dialog(page)).to_be_hidden()
-        expect(row.locator("td").nth(1)).to_have_text("1")
+        expect(row.locator("td").nth(1)).to_have_text("2")
         expect(page.locator("#message")).to_contain_text("完了しました")
 
         # 承認されていないモードは、CLI と同じ理由で拒否する
@@ -168,7 +170,7 @@ def test_admin_gui_flow(browser, deployed, admin_secret, origin, internal_words)
         submit(page, "変更")
         expect(page.locator("#form-error")).to_contain_text("承認されていません")
         dialog(page).get_by_role("button", name="キャンセル").click()
-        expect(row.locator("td").nth(1)).to_have_text("1")
+        expect(row.locator("td").nth(1)).to_have_text("2")
 
         # 利用者を追加し、その利用者が利用者用の画面でログインできる
         page.get_by_role("button", name="利用者を追加").click()
