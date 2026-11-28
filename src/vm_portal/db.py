@@ -352,6 +352,60 @@ class Database:
             )
         return changed
 
+    def set_user_password(self, username, password_hash):
+        """パスワードを変え、その利用者のセッションをすべて切る。"""
+        conn = self._connect()
+        try:
+            with conn:
+                changed = conn.execute(
+                    "UPDATE users SET password_hash = ? WHERE username = ?", (password_hash, username),
+                ).rowcount
+                conn.execute(
+                    "DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)", (username,),
+                )
+                return changed
+        finally:
+            conn.close()
+
+    # 管理者用の一覧。内部の名前（ノード、UPID、VM の固有値）とパスワードのハッシュは返さない
+    def tenant_overview(self):
+        return [dict(row) for row in self._execute(
+            "SELECT t.name, t.mode, t.vmid_min, t.vmid_max, t.quota_vms, t.quota_memory_mb, t.quota_disk_gb, "
+            "t.quota_backup_gb, "
+            "(SELECT count(*) FROM users u WHERE u.tenant_id = t.id) AS users, "
+            "(SELECT count(*) FROM vm_ownership o WHERE o.tenant_id = t.id) AS vms "
+            "FROM tenants t ORDER BY t.name"
+        )]
+
+    def user_overview(self):
+        rows = self._execute(
+            "SELECT u.username, t.name AS tenant, u.enabled, "
+            "(SELECT group_concat(role, char(31)) FROM user_roles r WHERE r.user_id = u.id) AS roles, "
+            "EXISTS (SELECT 1 FROM user_desktops d WHERE d.user_id = u.id) AS desktop "
+            "FROM users u JOIN tenants t ON t.id = u.tenant_id ORDER BY t.name, u.username"
+        )
+        return [
+            {
+                "username": row["username"],
+                "tenant": row["tenant"],
+                "roles": sorted(row["roles"].split("\x1f")) if row["roles"] else [],
+                "enabled": bool(row["enabled"]),
+                "desktop": bool(row["desktop"]),
+            }
+            for row in rows
+        ]
+
+    def vm_overview(self):
+        rows = self._execute(
+            "SELECT o.vmid, t.name AS tenant, o.origin, "
+            "EXISTS (SELECT 1 FROM vm_operations p WHERE p.vmid = o.vmid) OR o.state != 'ready' AS busy "
+            "FROM vm_ownership o JOIN tenants t ON t.id = o.tenant_id ORDER BY o.vmid"
+        )
+        return [
+            {"vmid": row["vmid"], "tenant": row["tenant"], "origin": row["origin"], "busy": bool(row["busy"])}
+            for row in rows
+        ]
+
     def _user(self, where, value):
         # 利用者の有無で DB の操作回数が変わらないよう、1 回の問い合わせで取得する
         rows = self._execute(

@@ -28,6 +28,7 @@ ISO_VOLID = re.compile(r"[A-Za-z][A-Za-z0-9_.-]*:iso/[A-Za-z0-9_.+-]+\.iso")
 CATALOG_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 BRIDGE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,14}")
 ADMIN_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+USER_PASSWORD_MIN = 12
 # 管理者は全テナントを扱うため、利用者より長くする
 ADMIN_PASSWORD_MIN = 16
 
@@ -36,6 +37,25 @@ def _read_password(from_stdin):
     if from_stdin:
         return sys.stdin.readline().rstrip("\r\n")
     return getpass.getpass("パスワード: ")
+
+
+def _user_password(args):
+    """利用者のパスワード。GUI からは args.password で渡り、CLI では標準入力か端末から読む。"""
+    password = getattr(args, "password", None)
+    if password is None:
+        password = _read_password(args.password_stdin)
+    if len(password) < USER_PASSWORD_MIN:
+        raise SystemExit(f"パスワードは{USER_PASSWORD_MIN}文字以上にしてください")
+    return password
+
+
+def _notice(args, message):
+    """注意を伝える。GUI からは args.notices に集め、応答で返す。"""
+    notices = getattr(args, "notices", None)
+    if notices is None:
+        print(message)
+    else:
+        notices.append(message)
 
 
 def _tenant_id(db, name):
@@ -80,6 +100,9 @@ def _parser():
     commands.add_parser("user-disable").add_argument("username")
     commands.add_parser("user-enable").add_argument("username")
     commands.add_parser("user-delete").add_argument("username")
+    user_password = commands.add_parser("user-password")
+    user_password.add_argument("username")
+    user_password.add_argument("--password-stdin", action="store_true")
     admin_add = commands.add_parser("admin-add")
     admin_add.add_argument("username")
     admin_add.add_argument("--password-stdin", action="store_true")
@@ -214,7 +237,7 @@ def _set_mode(args, db, matrix, pve):
         db.set_all_tenant_modes(args.mode)
     else:
         _require_change(db.set_tenant_mode(args.tenant, args.mode), args.tenant)
-    _warn_excess_privileges(db, matrix, pve)
+    _warn_excess_privileges(args, db, matrix, pve)
     return "all" if args.all else args.tenant, None if args.all else args.tenant, f"mode={args.mode}"
 
 
@@ -230,7 +253,7 @@ def _check_ha_token(required, pve):
         raise SystemExit("portal-ha トークンの権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
-def _warn_excess_privileges(db, matrix, pve):
+def _warn_excess_privileges(args, db, matrix, pve):
     # 引き下げは緊急の遮断にも使うため、PVE が不通でも失敗させない
     highest = max((tenant["mode"] for tenant in db.tenants()), default=1)
     required = matrix.privileges_for_mode(highest)
@@ -239,18 +262,21 @@ def _warn_excess_privileges(db, matrix, pve):
         held = pve.privileges()
         vm_held = [pve.vm_privileges(vmid) for vmid in db.ready_vmids()] if scoped and required - held else []
     except (SystemExit, Exception) as error:
-        print(f"注意: PVE トークンの権限を確認できませんでした: {error}")
+        # GUI では、PVE の応答の内容を画面に出さない
+        detail = "" if getattr(args, "notices", None) is not None else f": {error}"
+        _notice(args, f"注意: PVE トークンの権限を確認できませんでした{detail}")
         return
     excess = (held | set().union(*vm_held)) - required
     if excess:
-        print(
+        _notice(
+            args,
             f"注意: PVE トークンに、現在の最高モード {highest} では不要な権限があります: {sorted(excess)}。"
             f"token-privileges {highest} の内容に絞ってください"
         )
     if held and scoped and not required - held:
-        print(f"注意: PVE トークンの ACL が / にあります。最高モード {highest} なら VM ごとの ACL に絞れます")
+        _notice(args, f"注意: PVE トークンの ACL が / にあります。最高モード {highest} なら VM ごとの ACL に絞れます")
     if any(any(privileges.values()) for privileges in vm_held):
-        print("注意: PVE トークンの VM の権限が下位へ継承されています。ACL を propagate 0 にしてください")
+        _notice(args, "注意: PVE トークンの VM の権限が下位へ継承されています。ACL を propagate 0 にしてください")
 
 
 def _apply(args, db, matrix, pve):
@@ -314,9 +340,7 @@ def _apply(args, db, matrix, pve):
         case "user-add":
             _check_roles(matrix, args.role)
             tenant_id = _tenant_id(db, args.tenant)
-            password = _read_password(args.password_stdin)
-            if len(password) < 12:
-                raise SystemExit("パスワードは12文字以上にしてください")
+            password = _user_password(args)
             db.add_user(args.username, auth.hash_password(password), tenant_id, args.role)
             return args.username, args.tenant, "ok"
         case "user-roles":
@@ -328,6 +352,10 @@ def _apply(args, db, matrix, pve):
             return args.username, None, "ok"
         case "user-delete":
             _require_change(db.delete_user(args.username), args.username)
+            return args.username, None, "ok"
+        case "user-password":
+            password = _user_password(args)
+            _require_change(db.set_user_password(args.username, auth.hash_password(password)), args.username)
             return args.username, None, "ok"
         case "admin-add":
             _check_admin_name(args.username)

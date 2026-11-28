@@ -5,6 +5,8 @@ from pathlib import Path
 import yaml
 
 APPROVED = "approved"
+# 管理者用の GUI の操作の承認の状態。ステップとは別に持つ
+ADMIN_STATUS = "admin"
 TOKEN = "portal-vm"
 HA_TOKEN = "portal-ha"
 # モード 2 以上は VM の作成に / の権限が必要になる
@@ -25,6 +27,8 @@ class Matrix:
     ha_token_privileges: dict[int, frozenset[str]]
     # マトリクスに書かれていなければ、VM ごとの ACL を認めない
     vm_acl_max_mode: int = -1
+    # 承認済みのときだけ入る。空なら管理者用の操作の経路はすべて存在しない扱いにする
+    admin_operations: frozenset[str] = frozenset()
 
     def capabilities_for(self, roles, mode):
         """ロールが持つ capability のうち、モード以下のステップのものを返す。"""
@@ -78,12 +82,25 @@ def _expand(name, roles, seen=()):
     return result
 
 
+def _admin_operations(data):
+    operations = data.get("admin_operations") or {}
+    if not isinstance(operations, dict) or not all(
+        isinstance(name, str) and name.startswith("admin.") for name in operations
+    ):
+        raise MatrixError("admin_operations の名前は admin. で始めてください")
+    if data["status"].get(ADMIN_STATUS) != APPROVED:
+        return frozenset()
+    return frozenset(operations)
+
+
 def load_matrix(path):
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     status = data["status"]
     capabilities = data["capabilities"]
     approved_steps = frozenset(
-        int(key.removeprefix("step")) for key, value in status.items() if value == APPROVED
+        int(key.removeprefix("step"))
+        for key, value in status.items()
+        if key.startswith("step") and value == APPROVED
     )
     enabled = {name for name, cap in capabilities.items() if cap["step"] in approved_steps}
     roles = {}
@@ -101,4 +118,5 @@ def load_matrix(path):
         token_privileges=_token_privileges(data, TOKEN),
         ha_token_privileges=_token_privileges(data, HA_TOKEN),
         vm_acl_max_mode=_vm_acl_max_mode(data),
+        admin_operations=_admin_operations(data),
     )
