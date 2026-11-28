@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VM ポータルの管理</title>
+  <!-- same-origin では /admin/、separate-listener では管理者用のポートの /admin/ で開く。どちらでも相対パスで読む -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>VM ポータルの管理</h1>
+    <div id="account" hidden>
+      <span id="who"></span>
+      <button id="logout" type="button" class="quiet">ログアウト</button>
+    </div>
+  </header>
+
+  <main>
+    <form id="login" class="card narrow" hidden>
+      <h2>管理者のログイン</h2>
+      <label for="username">管理者名</label>
+      <input id="username" name="username" autocomplete="username" required maxlength="64">
+      <label for="password">パスワード</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+      <label for="code">確認コード（認証アプリの 6 桁）</label>
+      <input id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required pattern="[0-9]{6}" maxlength="6">
+      <button type="submit" class="primary">ログイン</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+
+    <p id="message" class="message" role="status" hidden></p>
+
+    <section id="tenants" hidden>
+      <div class="section-head">
+        <h2>テナント</h2>
+        <div class="actions">
+          <button id="tenant-add" type="button" class="primary-small">テナントを追加</button>
+          <button id="refresh" type="button" class="quiet">更新</button>
+        </div>
+      </div>
+      <p id="tenant-empty" hidden>テナントはありません。</p>
+      <div class="table-wrap">
+        <table id="tenant-table" hidden>
+          <thead>
+            <tr><th>名前</th><th>モード</th><th>VM ID の範囲</th><th>上限</th><th>利用者</th><th>VM</th><th>操作</th></tr>
+          </thead>
+          <tbody id="tenant-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="users" class="spaced" hidden>
+      <div class="section-head">
+        <h2>利用者</h2>
+        <button id="user-add" type="button" class="primary-small">利用者を追加</button>
+      </div>
+      <p id="user-empty" hidden>利用者はいません。</p>
+      <div class="table-wrap">
+        <table id="user-table" hidden>
+          <thead>
+            <tr><th>利用者名</th><th>テナント</th><th>ロール</th><th>状態</th><th>操作</th></tr>
+          </thead>
+          <tbody id="user-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="vms" class="spaced" hidden>
+      <div class="section-head">
+        <h2>VM の割り当て</h2>
+        <button id="vm-assign" type="button" class="primary-small">VM を割り当て</button>
+      </div>
+      <p id="vm-empty" hidden>割り当てた VM はありません。</p>
+      <div class="table-wrap">
+        <table id="vm-table" hidden>
+          <thead>
+            <tr><th>VM ID</th><th>テナント</th><th>登録の経路</th><th>状態</th><th>操作</th></tr>
+          </thead>
+          <tbody id="vm-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- 操作ごとの入力欄は admin.js が作る -->
+  <dialog id="form-dialog">
+    <form id="form" class="card" method="dialog">
+      <h2 id="form-title"></h2>
+      <p id="form-hint" class="hint" hidden></p>
+      <div id="form-fields" class="fields"></div>
+      <p id="form-error" class="error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="form-cancel" type="button">キャンセル</button>
+        <button id="form-submit" type="submit" class="primary-small"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="admin.js"></script>
+</body>
+</html>

@@ -21,7 +21,7 @@ from starlette.exceptions import HTTPException
 from websockets.exceptions import ConnectionClosed
 
 from . import auth
-from .admin_api import create_admin_app, create_admin_site
+from .admin_api import create_admin_app, create_admin_site, install_pages
 from .config import ADMIN_GUI_SAME_ORIGIN, ADMIN_GUI_SEPARATE, Settings
 from .console import (
     HANDSHAKE_SECONDS,
@@ -1016,6 +1016,7 @@ def create_app(settings=None, pve=None, db=None, pve_ha=None):
 
     if settings.admin_gui == ADMIN_GUI_SAME_ORIGIN:
         # 静的ファイルより先に置く。off と separate-listener のときは経路を作らず、/admin 以下は存在しない経路と同じになる
+        install_pages(app, ADMIN_PREFIX)
         app.mount(ADMIN_PREFIX, create_admin_app(app.state, settings.origin), name="admin")
     elif settings.admin_gui == ADMIN_GUI_SEPARATE:
         # 別のポートで待ち受けるアプリ。__main__.py が起動する
