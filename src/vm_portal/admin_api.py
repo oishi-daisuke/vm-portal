@@ -6,10 +6,11 @@ separate-listener のときは、別のポートで待ち受けるアプリの /
 import asyncio
 import ipaddress
 import time
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import Field
 
 from . import auth, totp
@@ -22,6 +23,16 @@ IDLE_SECONDS = 900
 DUMMY_TOTP_SECRET = totp.new_secret()
 LOGIN = "admin.login"
 LOGOUT = "admin.logout"
+# 管理者用の画面。利用者用の static とは別の場所に置き、利用者用のポートからは配らない
+ADMIN_STATIC_DIR = Path(__file__).parent / "admin_static"
+USER_STATIC_DIR = Path(__file__).parent / "static"
+# 画面のファイルは名前を固定する。パスから任意のファイルを選ばせない
+PAGES = {
+    "/": (ADMIN_STATIC_DIR / "index.html", "text/html; charset=utf-8"),
+    "/admin.js": (ADMIN_STATIC_DIR / "admin.js", "text/javascript; charset=utf-8"),
+    # 見た目は利用者用の画面とそろえる
+    "/style.css": (USER_STATIC_DIR / "style.css", "text/css; charset=utf-8"),
+}
 
 
 def _actor_name(username):
@@ -132,6 +143,27 @@ def create_admin_app(portal_state, origin):
     return app
 
 
+def install_pages(app, prefix):
+    """管理者用の画面のファイルを、管理者用のアプリを置く側に加える。管理者用のアプリより先に呼ぶ。
+
+    管理者用のアプリには、操作を宣言した経路と認証の経路だけを置く。画面は API を呼ぶだけで、権限を持たない。
+    """
+    for page, (path, media_type) in PAGES.items():
+        app.add_api_route(prefix + page, _page(path, media_type), methods=["GET"], include_in_schema=False)
+
+    # 画面は相対パスでファイルと API を読むため、末尾の / を付けて開かせる
+    def to_index():
+        return RedirectResponse(prefix + "/", status_code=308)
+    app.add_api_route(prefix, to_index, methods=["GET"], include_in_schema=False)
+
+
+def _page(path, media_type):
+    # 引数を持たない関数にする。引数があると、FastAPI がクエリから値を受け取ってしまう
+    def serve():
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
+    return serve
+
+
 def allowed_source(ip, networks):
     """送信元が許可した範囲にあるか。アドレスが分からない接続は許さない。"""
     if ip is None:
@@ -168,5 +200,6 @@ def create_admin_site(portal_state):
         return response
 
     install_error_handlers(site, origin)
+    install_pages(site, ADMIN_PREFIX)
     site.mount(ADMIN_PREFIX, create_admin_app(portal_state, origin), name="admin")
     return site

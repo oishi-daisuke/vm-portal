@@ -125,7 +125,7 @@ sudo vm-portal-admin vm-assign VMのID --tenant テナント名
 
 ## 管理者用の GUI
 
-管理者のアカウント、ログイン、テナントと利用者と VM の割り当ての API があります。画面は、まだありません。既定では出しません。出すときは、`.env` の `PORTAL_ADMIN_GUI` で公開方法を選び、デプロイし直します。
+管理者のアカウントでログインし、テナント、利用者、VM の割り当てをブラウザで変えられます。既定では出しません。出すときは、`.env` の `PORTAL_ADMIN_GUI` で公開方法を選び、デプロイし直します。
 
 | 値 | 動き | 危険 |
 |---|---|---|
@@ -163,6 +163,22 @@ sudo vm-portal-admin admin-add 管理者名
 - `admin-list`、`admin-disable`、`admin-enable`、`admin-delete` もあります。
 - TOTP の秘密は DB に平文で保存します。DB のフォルダ `/var/lib/vm-portal` は、`deploy.sh` の既定で `vm-portal` の利用者とグループだけが開けます。この権限を広げないでください。
 - セッションはログインから 1 時間、操作がなければ 15 分で切れます。
+
+### 画面で行う操作
+
+`same-origin` では `https://<利用者用のホスト>:8443/admin/`、`separate-listener` では `PORTAL_ADMIN_ORIGIN` の `/admin/` を開きます。
+
+| 区分 | 操作 | CLI のコマンド |
+|---|---|---|
+| テナント | 一覧、追加、モード、VM ID の範囲、上限、削除 | `tenant-list`、`tenant-add`、`tenant-mode`、`tenant-range`、`tenant-quota`、`tenant-delete` |
+| 利用者 | 一覧、追加、ロール、有効と無効、パスワードの再設定、削除 | `user-add`、`user-roles`、`user-enable`、`user-disable`、`user-password`、`user-delete` |
+| VM の割り当て | 一覧、割り当て、解除 | `vm-assign`、`vm-unassign` |
+
+- 検証は CLI と同じです。拒否したときは、CLI と同じ理由を表示します。
+- モードは 1 テナントずつ変えます。全テナントの一括変更（`tenant-mode --all`）は CLI で行います。
+- テナントと利用者の削除では、確認のため名前を入力し直します。
+- ネットワーク、ISO、復旧用の操作、デスクトップの紐付け、管理者の管理は CLI で行います。
+- 画面からの変更は、監査ログに `admin:<管理者名>` と送信元の IP アドレスで残ります。
 
 ## モードの切り替え
 
@@ -233,6 +249,8 @@ python -m pytest
 python -m pytest tests/contract
 python -m pytest tests/e2e
 ```
+
+管理者用の画面の E2E（`test_admin_gui_e2e.py`）は、デプロイした `PORTAL_ADMIN_GUI` の設定で動き、`off` なら飛ばします。`same-origin` と `separate-listener` のそれぞれでデプロイして実行します。`separate-listener` では、開発 PC のアドレスを `PORTAL_ADMIN_ALLOWED_SOURCES` に入れます。設定を変えた `.env` の写しは、`PORTAL_DEPLOY_ENV` で `deploy.sh` に渡せます。終わったら、既定の `.env` でデプロイし直します。テストは一時的な管理者、テナント、利用者を作り、終わったら消します。
 
 ## 接続数の制限
 
