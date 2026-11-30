@@ -2,7 +2,6 @@
 import importlib.util
 import subprocess
 import sys
-import unicodedata
 
 import pytest
 
@@ -484,18 +483,20 @@ def test_readable_requirement_row_is_counted(tree, row):
     assert "決まっていません: REQ-003" in result.stdout
 
 
-@pytest.mark.parametrize("row", [
+# ID と読める文字のない行は、要件の表の中でだけ拒否する
+WITHOUT_ID = ["| NFR-003 | 要件 |", "| 新規 | 要件 |", "|  | 要件 |", "| &#82;EQ-003 | 要件 |"]
+MALFORMED = [
     "REQ-003 | 要件", "| **REQ-003** | 要件 |", "| REQ-003、004 | 要件 |", "| `REQ-003` | 要件 |", "| [REQ-003](x) | 要件 |",
-    "| ~~REQ-003~~ | 要件 |", "| _REQ-003_ | 要件 |", "| \\REQ-003 | 要件 |", "| REQ\\-003 | 要件 |", "| &#82;EQ-003 | 要件 |",
+    "| ~~REQ-003~~ | 要件 |", "| _REQ-003_ | 要件 |", "| \\REQ-003 | 要件 |", "| REQ\\-003 | 要件 |",
     "| REQ\u2011003 | 要件 |", "| ＲＥＱ-003 | 要件 |", "| REQ-００３ | 要件 |", "| \u200bREQ-003 | 要件 |", "| req-003 | 要件 |",
-    "| REQ 003 | 要件 |", "| REQ_003 | 要件 |", "| NFR-003 | 要件 |", "| 新規 | 要件 |", "|  | 要件 |", "| 要件 REQ-003 | 要件 |",
+    "| REQ 003 | 要件 |", "| REQ_003 | 要件 |", "| 要件 REQ-003 | 要件 |",
     "| 要件 | REQ-003 |", "> | REQ-003 | 要件 |", "- REQ-003: 要件", "REQ-003: 要件",
-])
-@pytest.mark.parametrize("gap", ["", "\n"])
-def test_malformed_requirement_row_is_never_ignored(tree, row, gap):
-    if gap and "EQ" not in unicodedata.normalize("NFKC", row).upper() or gap and "&#82;" in row:
-        pytest.skip("表の外の、要件の ID を含まない行は、要件とみなさない")
-    add_requirement(tree, gap + row)
+]
+
+
+@pytest.mark.parametrize("row", [*MALFORMED, *("\n" + row for row in MALFORMED), *WITHOUT_ID])
+def test_malformed_requirement_row_is_never_ignored(tree, row):
+    add_requirement(tree, row)
     assert_refused(tree, "要件の行を読めません")
 
 
