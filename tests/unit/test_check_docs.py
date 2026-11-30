@@ -319,3 +319,24 @@ def test_line_reading_agrees_with_runtime():
 def test_existing_checks_still_run(tree, name, old, new, message):
     replace(tree, name, old, new)
     assert_refused(tree, message)
+
+
+@pytest.mark.parametrize("row", ["x" + ROW, ROW + "x"])
+def test_text_outside_the_cells_fails(tree, row):
+    replace(tree, TRACE, ROW, row)
+    result = check(tree)
+    assert result.returncode == 1
+    assert "列の数か書式" in result.stdout
+
+
+@pytest.mark.parametrize("name,header", [(TRACE, "| テスト | 対象 |"), (README, "| ステップ | 利用者ができること | 状態 |")])
+def test_repeated_header_fails(tree, name, header):
+    write(tree, name, (tree / name).read_text(encoding="utf-8") + f"\n{header}\n")
+    result = check(tree)
+    assert result.returncode == 1
+    assert "見出しの表が 1 つではありません" in result.stdout
+
+
+def test_tool_test_with_matching_name_needs_the_script(tree):
+    (tree / "scripts/tool.py").unlink()
+    assert_refused(tree, "scripts/ のファイルではありません")
