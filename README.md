@@ -29,7 +29,7 @@ Proxmox VE 9.2 以降のみ。
 |---|---|
 | [docs/requirements.md](docs/requirements.md) | 要件と各ステップの境界 |
 | [docs/architecture.md](docs/architecture.md) | 構成、脅威モデル、検証環境 |
-| [docs/deploy.md](docs/deploy.md) | デプロイ、利用者の登録、テストの実行 |
+| [docs/deploy.md](docs/deploy.md) | デプロイ、管理者の操作、運用、テストの実行 |
 | [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（ステップ0〜3と、管理者用の GUI の操作を承認済み） |
 | [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
 | [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |
