@@ -2,7 +2,7 @@
 
 Proxmox VE の API を中継し、利用者に見せる機能と情報を抽象化するセルフサービスポータルです。
 
-**状態: ステップ2までを検証環境で確認済み。** 本番環境での利用は想定していません。
+**状態: ステップ3までを検証環境で確認済み。** 本番環境での利用は想定していません。
 
 ## 段階
 
@@ -11,11 +11,13 @@ Proxmox VE の API を中継し、利用者に見せる機能と情報を抽象�
 | 0 | ログインすると、アカウントに紐付いたデスクトップ VM の noVNC へ接続する | 検証環境で確認済み（v0.3.0） |
 | 1 | 構築済み VM の noVNC コンソールと電源操作 | 検証環境で確認済み（v0.1.0） |
 | 2 | 1 に加えて VM の作成と削除 | 検証環境で確認済み（v0.2.0） |
-| 3 | 2 に加えてスナップショット、バックアップ、HA、アフィニティ | 設計中 |
+| 3 | 2 に加えてスナップショット、バックアップ、HA、アフィニティ | 検証環境で確認済み（v0.4.0）。ノード障害時のフェイルオーバーと、動的配置による VM の移動は未確認 |
 
 ネットワーク、ストレージ、ホストの管理権限は渡しません。そこまで必要な利用者には、Proxmox VE 自体を IaaS 上で貸し出す方が適切と考え、対象外にしています。
 
 提供する段階は、管理者がテナントごとにモードで切り替えられます。詳細は[要件](docs/requirements.md#モード)にあります。
+
+管理者の操作は CLI で行います。管理者用の GUI もありますが、既定では出しません。公開方法の選び方は[デプロイの手順](docs/deploy.md#管理者用の-gui)にあります。
 
 ## 対応バージョン
 
@@ -27,8 +29,8 @@ Proxmox VE 9.2 以降のみ。
 |---|---|
 | [docs/requirements.md](docs/requirements.md) | 要件と各ステップの境界 |
 | [docs/architecture.md](docs/architecture.md) | 構成、脅威モデル、検証環境 |
-| [docs/deploy.md](docs/deploy.md) | デプロイ、利用者の登録、テストの実行 |
-| [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（ステップ0、1、2は承認済み、以降は案） |
+| [docs/deploy.md](docs/deploy.md) | デプロイ、管理者の操作、運用、テストの実行 |
+| [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（ステップ0〜3と、管理者用の GUI の操作を承認済み） |
 | [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
 | [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |
 | [docs/loop.md](docs/loop.md) | 開発ループの手順と実行制限 |
