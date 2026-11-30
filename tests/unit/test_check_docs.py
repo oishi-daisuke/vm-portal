@@ -2,6 +2,7 @@
 import importlib.util
 import subprocess
 import sys
+import unicodedata
 
 import pytest
 
@@ -31,7 +32,7 @@ def tree(tmp_path):
     """検査に合格する小さなリポジトリを作る。"""
     files = {
         TRACE: f"{HEADER}\n{OTHER}\n{ROW}\n\n## 要件に対応しないテスト\n\n| テスト | 対象 |\n|---|---|\n| test_tool | scripts/tool.py |\n",
-        "docs/requirements.md": "| REQ-001 | 要件 |\n| REQ-002 | 要件 |\n",
+        "docs/requirements.md": "| ID | 要件 |\n|---|---|\n| REQ-001 | 要件 |\n| REQ-002 | 要件 |\n",
         MATRIX: "version: 1\nstatus:\n  step0: approved\n  # 注記\n  step1: draft\n  admin: approved\nroles: {}\n",
         NFR: NFR_TEXT, "docs/loop.md": "",
         README: "## 段階\n\n| ステップ | 利用者ができること | 状態 |\n|---|---|---|\n| 0 | 操作 | 検証環境で確認済み（v0.1.0） |\n| 1 | 操作 | 設計中 |\n\n## 文書\n",
@@ -454,7 +455,7 @@ def test_mention_elsewhere_is_not_a_decision(tree, text):
     assert_refused(tree, "決まっていません: REQ-002")
 
 
-@pytest.mark.parametrize("reason", ["", "-"])
+@pytest.mark.parametrize("reason", ["", "-", "--", "—", "ー", "。", "なし", "なし。", "未定", "TBD", "&nbsp;", "`-`", "\u200b", "_"])
 def test_unrelated_requirement_needs_a_reason(tree, reason):
     replace(tree, NFR, "| 理由 |\n|---|---|\n| REQ-002 | 理由 |", f"| 理由 |\n|---|---|\n| REQ-002 | {reason} |")
     assert_refused(tree, "理由がありません")
@@ -474,12 +475,46 @@ def test_missing_unrelated_table_fails(tree):
 
 
 @pytest.mark.parametrize("row", [
-    "|REQ-003 | 要件 |", "|  REQ-003 | 要件 |", "REQ-003 | 要件", "| **REQ-003** | 要件 |", "|\u3000REQ-003 | 要件 |",
-    "|\tREQ-003 | 要件 |", "  | REQ-003| 要件 |", "| REQ-003、004 | 要件 |", "| `REQ-003` | 要件 |",
+    "| REQ-003 | 要件 |", "|REQ-003 | 要件 |", "|  REQ-003 | 要件 |", "|\tREQ-003 | 要件 |", "  | REQ-003| 要件 |",
 ])
-def test_malformed_requirement_row_is_never_ignored(tree, row):
+def test_readable_requirement_row_is_counted(tree, row):
     add_requirement(tree, row)
+    result = check(tree)
+    assert "traceability.md にない要件: REQ-003" in result.stdout
+    assert "決まっていません: REQ-003" in result.stdout
+
+
+@pytest.mark.parametrize("row", [
+    "REQ-003 | 要件", "| **REQ-003** | 要件 |", "| REQ-003、004 | 要件 |", "| `REQ-003` | 要件 |", "| [REQ-003](x) | 要件 |",
+    "| ~~REQ-003~~ | 要件 |", "| _REQ-003_ | 要件 |", "| \\REQ-003 | 要件 |", "| REQ\\-003 | 要件 |", "| &#82;EQ-003 | 要件 |",
+    "| REQ\u2011003 | 要件 |", "| ＲＥＱ-003 | 要件 |", "| REQ-００３ | 要件 |", "| \u200bREQ-003 | 要件 |", "| req-003 | 要件 |",
+    "| REQ 003 | 要件 |", "| REQ_003 | 要件 |", "| NFR-003 | 要件 |", "| 新規 | 要件 |", "|  | 要件 |", "| 要件 REQ-003 | 要件 |",
+    "| 要件 | REQ-003 |", "> | REQ-003 | 要件 |", "- REQ-003: 要件", "REQ-003: 要件",
+])
+@pytest.mark.parametrize("gap", ["", "\n"])
+def test_malformed_requirement_row_is_never_ignored(tree, row, gap):
+    if gap and "EQ" not in unicodedata.normalize("NFKC", row).upper() or gap and "&#82;" in row:
+        pytest.skip("表の外の、要件の ID を含まない行は、要件とみなさない")
+    add_requirement(tree, gap + row)
     assert_refused(tree, "要件の行を読めません")
+
+
+@pytest.mark.parametrize("text", ["REQ-001 は `a|b` を返す", "| 段階 | 要件 |\n|---|---|\n| REQ-001 | 補足 |", "REQ-001 の補足"])
+def test_mention_of_known_requirement_passes(tree, text):
+    write(tree, REQUIREMENTS, (tree / REQUIREMENTS).read_text(encoding="utf-8") + f"\n{text}\n")
+    assert check(tree).returncode == 0
+
+
+@pytest.mark.parametrize("text", [
+    "```\n<!--\n```", "`<!--`", "\\<!--", "<!-->", "```x```", "~~~", "<div hidden>", "</div>", "<?x", "    | REQ-001 | 理由 |",
+    "\t| REQ-001 | 理由 |",
+])
+@pytest.mark.parametrize("name", [REQUIREMENTS, TRACE, NFR])
+def test_markup_that_can_hide_a_table_fails(tree, name, text):
+    write(tree, name, (tree / name).read_text(encoding="utf-8") + f"\n{text}\n")
+    result = check(tree)
+    assert result.returncode == 1
+    assert "使えない書き方" in result.stdout
 
 
 def test_duplicate_requirement_fails(tree):
@@ -496,3 +531,37 @@ def test_row_in_place_of_separator_fails(tree, name):
     result = check(tree)
     assert result.returncode == 1
     assert "区切りの行" in result.stdout
+
+
+@pytest.mark.parametrize("separator", ["|---|", "| |", "|:|:|:|:|:|:|:|", "|---|---|---|---|---|---|---|---|", "|-:-|---|---|---|---|---|---|"])
+def test_wrong_separator_fails(tree, separator):
+    replace(tree, NFR, "|---|---|---|---|---|---|---|", separator)
+    assert_refused(tree, "区切りの行")
+
+
+def test_aligned_separator_passes(tree):
+    replace(tree, NFR, "|---|---|---|---|---|---|---|", "| :---: |:--|--:|---|---| - |---|")
+    assert check(tree).returncode == 0
+
+
+@pytest.mark.parametrize("old,new,message", [
+    ("対象外 | - | -", "済み | - | -", "の区分が"),
+    ("対象外 | - | -", "対象外 | 9 | -", "のステップが"),
+    ("| A.34 |", "| A.1x |", "番号を読めません"),
+    ("| A.34 |", "| A.1.1 |", "番号を読めません"),
+])
+def test_last_nfr_row_is_checked(tree, old, new, message):
+    row = "| A.34 | 可用性 | 項目 | 対象外 | - | - | 内容 |"
+    replace(tree, NFR, row, row.replace(old, new))
+    assert_refused(tree, message)
+
+
+def test_every_reason_is_checked(tree):
+    replace(tree, NFR, "REQ-001, loop.md", "loop.md")
+    replace(tree, NFR, NFR_NONE, NFR_NONE + "\n| REQ-001 | - |")
+    assert_refused(tree, "理由がありません")
+
+
+def test_requirement_row_outside_the_nfr_tables_fails(tree):
+    write(tree, NFR, (tree / NFR).read_text(encoding="utf-8") + "\n| 要件 | メモ |\n|---|---|\n| REQ-001 | メモ |\n")
+    assert_refused(tree, "表の外に")
