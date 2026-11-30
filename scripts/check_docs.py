@@ -13,7 +13,9 @@ NFR_HEADER = "| 番号 | 大項目 | 中項目 | 区分 | ステップ | 対応�
 UNRELATED_HEADER = "| 要件 | 理由 |"
 # 対応する要件か文書が要る区分
 NFR_RELATED = ("対象", "一部")
-NFR_KINDS = (*NFR_RELATED, "対象外", "未定")
+# 要件を書けない区分。書けると、関係しない理由を書かずに判断済みにできる
+NFR_UNUSED = ("対象外", "未定")
+NFR_KINDS = (*NFR_RELATED, *NFR_UNUSED)
 # 実装の列で、省略してよいフォルダ
 SOURCE_DIR = "src/vm_portal/"
 TRACE_HEADER = "| 要件 | 設計（権限マトリクス、設計書） | 実装 | 単体 | 契約 | E2E | 認可 | 漏えい | 状態 |"
@@ -233,7 +235,9 @@ def check_nfr():
                 errors.append(f"{number} は「{kind}」なのに、対応する要件、文書がありません")
             continue
         for name in items(references):
-            if name in required:
+            if name in required and kind in NFR_UNUSED:
+                errors.append(f"{number} は「{kind}」なので、要件を書けません: {name}")
+            elif name in required:
                 related.add(name)
             # 文書は、リポジトリのルートからのパスか、先頭の docs/ を省いたパス
             elif name not in files and "docs/" + name not in files:
