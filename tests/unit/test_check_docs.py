@@ -390,6 +390,47 @@ def test_every_nfr_class_is_accepted(tree, value):
     assert check(tree).returncode == 0
 
 
+UNUSED_ROW = "| A.{} | 可用性 | 項目 | 対象外 | - | - |"
+
+
+@pytest.mark.parametrize("kind", ["対象外", "未定"])
+@pytest.mark.parametrize("references", ["REQ-001", "REQ-001, loop.md", "loop.md, REQ-001"])
+@pytest.mark.parametrize("row", [1, 34])
+def test_requirement_in_unused_nfr_row_fails(tree, kind, references, row):
+    """ほかの「対象」の行や、関係しない要件の表での判断があっても認めない。"""
+    replace(tree, NFR, UNUSED_ROW.format(row), f"| A.{row} | 可用性 | 項目 | {kind} | - | {references} |")
+    assert_refused(tree, f"A.{row} は「{kind}」なので、要件を書けません: REQ-001")
+
+
+def test_every_requirement_in_unused_nfr_row_is_reported(tree):
+    replace(tree, NFR, UNUSED_ROW.format(1), "| A.1 | 可用性 | 項目 | 未定 | - | REQ-001, loop.md, REQ-002 |")
+    assert_refused(tree, "A.1 は「未定」なので、要件を書けません")
+    assert [line.rpartition(": ")[2] for line in check(tree).stdout.splitlines()] == ["REQ-001", "REQ-002"]
+
+
+@pytest.mark.parametrize("kind", ["対象外", "未定"])
+def test_requirement_in_unused_nfr_row_is_not_a_decision(tree, kind):
+    replace(tree, NFR, "REQ-001, loop.md", "loop.md")
+    replace(tree, NFR, UNUSED_ROW.format(1), f"| A.1 | 可用性 | 項目 | {kind} | - | REQ-001 |")
+    result = check(tree)
+    assert result.returncode == 1
+    assert "決まっていません: REQ-001" in result.stdout
+    assert f"A.1 は「{kind}」なので、要件を書けません: REQ-001" in result.stdout
+
+
+@pytest.mark.parametrize("kind", ["対象外", "未定"])
+def test_unused_nfr_row_may_refer_to_documents(tree, kind):
+    replace(tree, NFR, UNUSED_ROW.format(1), f"| A.1 | 可用性 | 項目 | {kind} | - | loop.md, README.md |")
+    assert check(tree).returncode == 0
+
+
+@pytest.mark.parametrize("kind", ["対象", "一部"])
+def test_requirement_in_related_nfr_row_is_a_decision(tree, kind):
+    replace(tree, NFR, "REQ-001, loop.md", "loop.md")
+    replace(tree, NFR, UNUSED_ROW.format(1), f"| A.1 | 可用性 | 項目 | {kind} | 1 | REQ-001 |")
+    assert check(tree).returncode == 0
+
+
 def test_undecided_row_may_have_no_reference(tree):
     replace(tree, NFR, "| 対象外 | - | - |", "| 未定 | - | - |")
     assert check(tree).returncode == 0
