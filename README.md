@@ -76,6 +76,8 @@ Proxmox VE（9.2 以降）の上で、テナントの利用者に VM を使わ�
 
 ### 手で入れる場合
 
+作業端末は Windows 11 で、Git for Windows の Git Bash から実行します。
+
 1. 想定する PVE クラスタを用意する
 2. `.env.example` を `.env` にコピーし、PVE の接続先と SSH 鍵を書く
 3. PVE に、ポータル用の利用者とトークンを作る（[準備](docs/deploy.md#準備)のコマンド）

@@ -63,9 +63,11 @@
 
 ### 配備元の端末
 
+Windows 11 を想定します。macOS と Linux の端末は想定しません。作業端末では Python を使いません。重い処理は PVE のノードとポータルの VM の上で動き、端末は SSH で中継するだけです。
+
 | 必要なもの | 用途 |
 |---|---|
-| Bash、Git、OpenSSH クライアント（Windows では Git Bash） | 2 つのスクリプトの実行 |
+| Git for Windows（Git Bash、Git、OpenSSH クライアント） | 2 つのスクリプトの実行と、PVE とポータルの VM への接続。Claude Code を入れた端末には入っている |
 | `PVE_SSH_KEY` の秘密鍵と、同じ名前の `.pub`（`.pub` は VM の作成で使う） | PVE とポータルの VM への接続。パスフレーズを聞かれると失敗する |
 | PVE への SSH | VM の作成と、デプロイのたびの CA 証明書の取得 |
 | ポータルの VM への SSH | デプロイ |
