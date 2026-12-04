@@ -74,11 +74,19 @@ Windows 11 を想定します。macOS と Linux の端末は想定しません�
 
 ### 作成スクリプトの前提
 
-`create_portal_vm.sh` は検証環境に合わせてあり、次の値を設定で変えられません。**合わない環境では使わず、[ポータルの VM](#ポータルの-vm) の条件を満たす VM を手で作り、`PORTAL_SSH_TARGET` を設定して `deploy.sh` から始めます。** 手で作った VM へのデプロイは確かめていません。
+`create_portal_vm.sh` は `PVE_SSH_TARGET` のノードに VM を作ります。ディスクと seed ISO のストレージ、ブリッジは、`.env` で指定しなければノードの設定から次の順に決めます。1 つに決まらなければ、候補を表示して何も作らずに止まるので、`.env` に指定してから実行し直します。
 
-- ストレージ `nfs`（`/mnt/pve/nfs`）。ISO と、VM のディスクを置く
-- ブリッジ `vmbr0`。VLAN のタグは付けない。IP アドレスは DHCP
-- ノードの `genisoimage`、`curl`、`python3` と、`cloud-images.ubuntu.com` への HTTPS
+| 項目 | 指定する設定 | 指定がないときの決め方 |
+|---|---|---|
+| ディスク | `PORTAL_HOST_DISK_STORAGE` | `images` を置けるストレージのうち、共有のものが 1 つならそれ。共有がなく、ローカルが 1 つならそれ |
+| seed ISO | `PORTAL_HOST_ISO_STORAGE` | ディスクのストレージが `iso` を置けるならそれ。ほかは、ディスクと同じ順 |
+| ブリッジ | `PORTAL_HOST_BRIDGE` | ブリッジ（OVS を含む）が 1 つならそれ。複数なら、ノードの既定の経路（ゲートウェイ）があるもの |
+| VLAN のタグ | `PORTAL_HOST_VLAN` | 付けない |
+
+- ディスクをローカルのストレージに置くと、警告を表示します。ポータルの VM のライブマイグレーションと HA は使えません。共有ストレージを推奨します。
+- seed ISO は初回の起動の後に消します。ISO を置けるストレージ（ファイル型）なら、種類を問いません。
+- IP アドレスは DHCP で受け取ります。ブリッジ（と VLAN）に DHCP がない環境では使わず、[ポータルの VM](#ポータルの-vm) の条件を満たす VM を手で作り、`PORTAL_SSH_TARGET` を設定して `deploy.sh` から始めます。手で作った VM へのデプロイは確かめていません。
+- ノードの `genisoimage`、`curl`、`python3` と、`cloud-images.ubuntu.com` への HTTPS が要ります。
 
 ## 設定の一覧
 
@@ -92,6 +100,8 @@ Windows 11 を想定します。macOS と Linux の端末は想定しません�
 | `PORTAL_SSH_TARGET` | 必須 | - | `ops@IP アドレス`。ホスト名では証明書を作れない |
 | `PVE_TOKEN_ID`、`PVE_TOKEN_SECRET` | 必須 | - | `portal-vm` のトークン |
 | `PORTAL_VMID`、`TEST_VMID_MIN`、`TEST_VMID_MAX` | 作成時 | - | 作成スクリプトが使う。ポータルの VM ID はテスト用の範囲の外。範囲はテストでも使う |
+| `PORTAL_HOST_DISK_STORAGE`、`PORTAL_HOST_ISO_STORAGE`、`PORTAL_HOST_BRIDGE` | 任意 | 自動 | 作成スクリプトが使う。ポータルの VM のディスクと seed ISO のストレージ、ブリッジ。[決め方](#作成スクリプトの前提) |
+| `PORTAL_HOST_VLAN` | 任意 | 空 | 作成スクリプトが使う。ポータルの VM の NIC の VLAN のタグ（1 から 4094） |
 | `PORTAL_VM_NODES`、`PORTAL_VM_STORAGE` | 2 | 空 | VM の作成先のノード（カンマ区切り）とストレージ |
 | `PVE_HA_TOKEN_ID`、`PVE_HA_TOKEN_SECRET` | 3 | 空 | `portal-ha` のトークン |
 | `PORTAL_BACKUP_STORAGE` | 任意 | `PORTAL_VM_STORAGE` | バックアップの保存先 |
@@ -198,7 +208,7 @@ pvesh set /cluster/options --crs "ha=dynamic,ha-auto-rebalance=1"
 
 ## VM の作成
 
-`.env` の `PORTAL_VMID` にテスト用の範囲の外の ID を指定して実行します。表示された IP アドレスを、`.env` の `PORTAL_SSH_TARGET` に `ops@<IP アドレス>` の形で設定します。環境が合わないときは[作成スクリプトの前提](#作成スクリプトの前提)を見てください。
+`.env` の `PORTAL_VMID` にテスト用の範囲の外の ID を指定して実行します。表示された IP アドレスを、`.env` の `PORTAL_SSH_TARGET` に `ops@<IP アドレス>` の形で設定します。ストレージとブリッジの決め方と、候補を示して止まったときの指定は[作成スクリプトの前提](#作成スクリプトの前提)を見てください。
 
 ```sh
 bash scripts/create_portal_vm.sh
