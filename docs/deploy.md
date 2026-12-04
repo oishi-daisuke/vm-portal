@@ -86,6 +86,7 @@ Windows 11 を想定します。macOS と Linux の端末は想定しません�
 - ディスクをローカルのストレージに置くと、警告を表示します。ポータルの VM のライブマイグレーションと HA は使えません。共有ストレージを推奨します。
 - seed ISO は初回の起動の後に消します。ISO を置けるストレージ（ファイル型）なら、種類を問いません。
 - IP アドレスは DHCP で受け取ります。ブリッジ（と VLAN）に DHCP がない環境では使わず、[ポータルの VM](#ポータルの-vm) の条件を満たす VM を手で作り、`PORTAL_SSH_TARGET` を設定して `deploy.sh` から始めます。手で作った VM へのデプロイは確かめていません。
+- 決め方の判定（`scripts/choose_portal_host.py`）は、SSH の先のノードの `python3` で動きます。作業端末では Git Bash と SSH だけを使います。
 - ノードの `genisoimage`、`curl`、`python3` と、`cloud-images.ubuntu.com` への HTTPS が要ります。
 
 ## 設定の一覧
