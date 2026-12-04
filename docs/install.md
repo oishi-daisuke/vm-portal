@@ -19,6 +19,7 @@
 | 提供する最高モード（0〜3） | 作る権限と、必要な前提 |
 | `PVE_API_URL` に書くノードのアドレス | 同じクラスタのノードだけ |
 | ポータルの VM の ID | `PORTAL_VMID` |
+| 読み取りで 1 つに決まらなかったときだけ: ポータルの VM のディスクのストレージ、ブリッジ、VLAN のタグ | `PORTAL_HOST_DISK_STORAGE`、`PORTAL_HOST_BRIDGE`、`PORTAL_HOST_VLAN` |
 | トークンの有効期限 | `portal-vm` のトークンと利用者 |
 | モード 2 以上: VM の作成先のノードとストレージ | `PORTAL_VM_NODES`、`PORTAL_VM_STORAGE` |
 | モード 3: 動的配置を使うか | CRS の変更の要否 |
@@ -38,7 +39,9 @@
 | 動的配置 | `pvesh get /cluster/options --output-format json` | 今の `crs` の値を控える |
 | 名前の衝突 | `pveum user list`、`pveum role list` | 作る名前がない |
 | VM ID | `pvesh get /cluster/resources --type vm --output-format json` | `PORTAL_VMID` が空いている |
-| 作成スクリプトの前提 | [作成スクリプトの前提](deploy.md#作成スクリプトの前提) | 合わなければ、ポータルの VM は人に用意してもらう |
+| ポータルの VM の置き場所 | `pvesh get /nodes/$(hostname)/storage --content images --enabled 1 --output-format json`（`iso` も） | [決め方](deploy.md#作成スクリプトの前提)で 1 つに決まる。決まらなければ候補を示して人に聞く。ローカルだけなら、ライブマイグレーションと HA が使えないことを伝える |
+| ブリッジ | `pvesh get /nodes/$(hostname)/network --type any_bridge --output-format json` | 同上。DHCP がないなら、ポータルの VM は人に用意してもらう |
+| 作成スクリプトのほかの前提 | [作成スクリプトの前提](deploy.md#作成スクリプトの前提) | 合わなければ、ポータルの VM は人に用意してもらう |
 
 結果を、README の「想定する PVE クラスタ」と[前提条件](deploy.md#pve)に照らします。合わない点があれば、報告して止まります。
 
@@ -48,7 +51,7 @@
 
 - 最高モードと、そのために作る利用者、ロール、トークン、ACL の一覧
 - ACL を VM ごとにするか `/` にするか（[準備](deploy.md#準備)。最高モードが 1 以下なら VM ごと）
-- 作るポータルの VM（ID、作成先）
+- 作るポータルの VM（ID、ディスクのストレージ、ブリッジ。ローカルのストレージなら、その影響）
 - トークンの有効期限
 - モード 3 で動的配置を使うなら、CRS の今の値と、変更後の値（今の値のほかの項目を残す）。これは個別に同意を取ります
 
@@ -62,7 +65,7 @@
 
 ## 4. ポータルの VM とデプロイ
 
-1. `bash scripts/create_portal_vm.sh` で VM を作り、表示された IP アドレスを `.env` の `PORTAL_SSH_TARGET` に `ops@<IP アドレス>` で書きます。前提に合わない環境では、人が用意した VM を使います。
+1. `bash scripts/create_portal_vm.sh` で VM を作り、表示された IP アドレスを `.env` の `PORTAL_SSH_TARGET` に `ops@<IP アドレス>` で書きます。候補を示して止まったら、人に選んでもらい `.env` に書いてから実行し直します。前提に合わない環境では、人が用意した VM を使います。
 2. `bash scripts/deploy.sh` でデプロイします。
 
 ## 5. 確かめる

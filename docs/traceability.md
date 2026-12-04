@@ -71,3 +71,4 @@ REQ-010、015、016 は、実装とほかのテストが終わり、手動では
 | テスト | 対象 |
 |---|---|
 | test_check_docs | scripts/check_docs.py |
+| test_choose_portal_host | scripts/choose_portal_host.py |
