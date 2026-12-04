@@ -15,7 +15,7 @@ Proxmox VE の API を中継し、利用者に見せる機能と情報を抽象�
 
 ネットワーク、ストレージ、ホストの管理権限は渡しません。そこまで必要な利用者には、Proxmox VE 自体を IaaS 上で貸し出す方が適切と考え、対象外にしています。
 
-提供する段階は、管理者がテナントごとにモードで切り替えられます。詳細は[要件](docs/requirements.md#モード)にあります。
+提供する段階は、管理者がテナントごとにモードで切り替えられます。各モードの違いと選び方は[モード](docs/modes.md)にあります。
 
 管理者の操作は CLI で行います。管理者用の GUI もありますが、既定では出しません。公開方法の選び方は[デプロイの手順](docs/deploy.md#管理者用の-gui)にあります。
 
@@ -25,11 +25,19 @@ Proxmox VE 9.2 以降のみ。
 
 ## 文書
 
+| 目的 | 読む順番 |
+|---|---|
+| 何ができるかを知る | [要件](docs/requirements.md) → [モード](docs/modes.md) |
+| 導入する | [脅威モデル](docs/architecture.md#脅威モデル) → [モードの選び方](docs/modes.md#選び方) → [前提条件](docs/deploy.md#前提条件) → [デプロイと運用](docs/deploy.md) |
+| 設計を理解する | [モード](docs/modes.md) → [構成](docs/architecture.md) → [権限マトリクス](docs/permission-matrix.yaml) |
+| 品質を評価する | [トレーサビリティ表](docs/traceability.md) → [非機能要求グレードとの対応](docs/nfr-grade-mapping.md) → [評価の種類](docs/loop.md#評価) → [攻撃者視点のレビュー](prompts/evaluate.md) |
+
 | 文書 | 内容 |
 |---|---|
 | [docs/requirements.md](docs/requirements.md) | 要件と各ステップの境界 |
-| [docs/architecture.md](docs/architecture.md) | 構成、脅威モデル、検証環境 |
-| [docs/deploy.md](docs/deploy.md) | デプロイ、管理者の操作、運用、テストの実行 |
+| [docs/modes.md](docs/modes.md) | モードの設計思想、比較、動作、選び方 |
+| [docs/architecture.md](docs/architecture.md) | 構成、処理の流れ、データの保存、脅威モデル、検証環境 |
+| [docs/deploy.md](docs/deploy.md) | 前提条件、設定の一覧、デプロイ、管理者の操作、運用、更新と復元、テストの実行 |
 | [docs/permission-matrix.yaml](docs/permission-matrix.yaml) | ロール、操作、PVE API、PVE 権限の対応（ステップ0〜3と、管理者用の GUI の操作を承認済み） |
 | [docs/traceability.md](docs/traceability.md) | 要件、設計、実装、テストのトレーサビリティ表 |
 | [docs/nfr-grade-mapping.md](docs/nfr-grade-mapping.md) | IPA 非機能要求グレードとの対応表 |

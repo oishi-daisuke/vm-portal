@@ -32,7 +32,7 @@ REQ-010、015、016 は、実装とほかのテストが終わり、手動では
 | REQ-006 | permission-matrix: pve_minimum | src/vm_portal/app.py, pve.py | test_foundation, test_api_endpoints | test_pve_contract | n/a | n/a | n/a | 合格 |
 | REQ-007 | dependencies.md | scripts/check_dependencies.py, scripts/check_vendored.py, .github/workflows/ci.yml | CI, test_check_vendored | n/a | n/a | n/a | n/a | 合格 |
 | REQ-008 | references.md | docs/references.md | n/a | n/a | n/a | n/a | n/a | 合格 |
-| REQ-009 | permission-matrix: status, requirements.md: モード | src/vm_portal/matrix.py, admin.py, app.py | test_modes | test_step2_contract | test_step2_e2e | test_modes | n/a | 合格 |
+| REQ-009 | permission-matrix: status, requirements.md: モード, modes.md | src/vm_portal/matrix.py, admin.py, app.py | test_modes | test_step2_contract | test_step2_e2e | test_modes | n/a | 合格 |
 | REQ-010 | architecture.md: 脅威モデル, deploy.md | src/vm_portal/config.py, __main__.py, app.py, firewall.py, deploy/vm-portal.nft, scripts/deploy.sh | test_firewall | n/a | - | test_proxy | n/a | 実装中 |
 | REQ-011 | desktop.console | src/vm_portal/app.py, static/desktop.js | test_desktop | test_desktop_e2e | test_desktop_e2e | test_desktop | test_desktop | 合格 |
 | REQ-012 | desktop.console | src/vm_portal/db.py, admin.py | test_desktop | n/a | test_desktop_e2e | test_desktop | n/a | 合格 |

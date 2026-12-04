@@ -1,6 +1,100 @@
 # デプロイと運用
 
-ステップ1の時点で対象にしているのは検証環境の1環境だけです。本番の運用手順ではありません。
+検証環境の 1 環境を対象にした手順です。本番の運用手順ではありません。
+
+進める順番は、前提条件の確認、準備、VM の作成、デプロイ、テナントと利用者の登録です。モードの選び方は[モード](modes.md#選び方)にあります。
+
+## 前提条件
+
+### ポータルの VM
+
+ポータルは VM で動かします（LXC は使いません）。`scripts/create_portal_vm.sh` が作る構成と、検証環境での実測は次のとおりです。**最小の要件を測った値ではありません。** 実測はデモ用の 4 テナント、接続のない状態の値です（2026-12-01）。
+
+| 項目 | スクリプトの値 | 検証環境での実測 |
+|---|---|---|
+| OS | Ubuntu 24.04（クラウドイメージ） | 24.04.5 |
+| CPU | 2 コア | - |
+| メモリ | 2048 MB。サービスの上限は 1500 MB（`MemoryMax`） | サービスの最大 約 75 MB |
+| ディスク | 10 GB | OS を含めて 2.4 GB |
+| Python | OS の `python3`（3.12 以上） | 3.12.3 |
+| パッケージ | `qemu-guest-agent`、`python3-venv`、`openssl`、`curl`、`nftables` | - |
+| init | systemd | - |
+| 管理用の利用者 | `ops`。SSH の公開鍵でログインし、パスワードなしで `sudo` できる | - |
+| IP アドレス | DHCP | - |
+| 時刻 | 設定しない（Ubuntu の既定の同期に任せる） | `systemd-timesyncd` で同期 |
+
+- IP アドレスは固定します（DHCP の予約でもかまいません）。変わると証明書の作り直しが要ります。
+- 時刻を同期します。管理者の TOTP が許すずれは前後 30 秒です。セッションの期限にも影響します。
+- VM に `vm-portal-infra` のタグを付け、テナントへ割り当てられないようにします。スクリプトは自動で付けます。
+- 監査ログは消えずに増えるので、ディスクの空きを監視します。
+
+### 通信
+
+| 向き | 相手 | ポート | 用途 | 必要な時期 |
+|---|---|---|---|---|
+| 受信 | 利用者のブラウザ、またはリバースプロキシ | 8443/TCP | 画面、API、コンソール（WebSocket） | 常時 |
+| 受信 | 管理者のブラウザ | `PORTAL_ADMIN_LISTEN` のポート/TCP | 管理者用の GUI | `separate-listener` のときだけ |
+| 受信 | 配備元の端末 | 22/TCP | デプロイと管理 CLI | デプロイと管理のとき |
+| 送信 | PVE の各ノード | 8006/TCP（`PVE_API_URL` のポート） | API とコンソールの中継 | 常時 |
+| 送信 | DNS、NTP のサーバー | 53、123 | 名前解決、時刻の同期 | 常時 |
+| 送信 | Ubuntu のリポジトリ、PyPI | 80、443/TCP | OS と Python のパッケージの導入 | 構築、更新のとき |
+
+- ポータルから PVE へは SSH で接続しません。コンソールも API のポートを通るので、VNC のポートは要りません。
+- ポータルの nftables の規則は、8443 番と管理者用のポートだけを扱います。SSH などは制限しないので、必要なら別に制限します。
+- 8443 番は IPv4 だけで待ち受けます。
+
+### PVE
+
+| 項目 | 条件 | 必要なモード |
+|---|---|---|
+| バージョン | 9.2 以降。`PVE_API_URL` のすべてのノード | すべて |
+| 証明書 | クラスタの CA（`/etc/pve/pve-root-ca.pem`）で検証でき、`PVE_API_URL` のアドレスを含む | すべて |
+| 利用者とトークン | [準備](#準備)のとおり | すべて |
+| ストレージ | qcow2 のディスクを置け、`PORTAL_VM_NODES` の全ノードから使える。NFS で確認 | 2 以上 |
+| CPU | `x86-64-v2-AES` に対応 | 2 以上 |
+| クラスタ | 3 ノード以上と共有ストレージ（HA を使うため） | 3 |
+| バックアップの保存先 | 共有ストレージ | 3 |
+
+### 配備元の端末
+
+| 必要なもの | 用途 |
+|---|---|
+| Bash、Git、OpenSSH クライアント（Windows では Git Bash） | 2 つのスクリプトの実行 |
+| `PVE_SSH_KEY` の秘密鍵と、同じ名前の `.pub`（`.pub` は VM の作成で使う） | PVE とポータルの VM への接続。パスフレーズを聞かれると失敗する |
+| PVE への SSH | VM の作成と、デプロイのたびの CA 証明書の取得 |
+| ポータルの VM への SSH | デプロイ |
+
+### 作成スクリプトの前提
+
+`create_portal_vm.sh` は検証環境に合わせてあり、次の値を設定で変えられません。**合わない環境では使わず、[ポータルの VM](#ポータルの-vm) の条件を満たす VM を手で作り、`PORTAL_SSH_TARGET` を設定して `deploy.sh` から始めます。** 手で作った VM へのデプロイは確かめていません。
+
+- ストレージ `nfs`（`/mnt/pve/nfs`）。ISO と、VM のディスクを置く
+- ブリッジ `vmbr0`。VLAN のタグは付けない。IP アドレスは DHCP
+- ノードの `genisoimage`、`curl`、`python3` と、`cloud-images.ubuntu.com` への HTTPS
+
+## 設定の一覧
+
+`.env` に書きます。「必須」はデプロイに必要なもの、数字はそのモード以上を提供するときに必要なものです。
+
+| 設定 | 必須 | 既定 | 内容 |
+|---|---|---|---|
+| `PVE_API_URL` | 必須 | - | PVE API の接続先。カンマ区切りで複数 |
+| `PVE_SSH_TARGET` | 必須 | - | CA 証明書の取得と VM の作成に使う PVE の SSH の接続先 |
+| `PVE_SSH_KEY` | 必須 | - | PVE とポータルの VM への SSH の秘密鍵 |
+| `PORTAL_SSH_TARGET` | 必須 | - | `ops@IP アドレス`。ホスト名では証明書を作れない |
+| `PVE_TOKEN_ID`、`PVE_TOKEN_SECRET` | 必須 | - | `portal-vm` のトークン |
+| `PORTAL_VMID`、`TEST_VMID_MIN`、`TEST_VMID_MAX` | 作成時 | - | 作成スクリプトが使う。ポータルの VM ID はテスト用の範囲の外。範囲はテストでも使う |
+| `PORTAL_VM_NODES`、`PORTAL_VM_STORAGE` | 2 | 空 | VM の作成先のノード（カンマ区切り）とストレージ |
+| `PVE_HA_TOKEN_ID`、`PVE_HA_TOKEN_SECRET` | 3 | 空 | `portal-ha` のトークン |
+| `PORTAL_BACKUP_STORAGE` | 任意 | `PORTAL_VM_STORAGE` | バックアップの保存先 |
+| `PORTAL_ORIGIN` | 任意 | `https://<IP アドレス>:8443` | 利用者がブラウザで開く URL |
+| `PORTAL_TRUSTED_PROXIES` | 任意 | 空 | [リバースプロキシ](#リバースプロキシの配下で動かす)の範囲 |
+| `PORTAL_SESSION_HOURS`、`PORTAL_CONSOLE_HOURS` | 任意 | 12 | 上限の時間。1 から 24 |
+| `PORTAL_ADMIN_GUI` | 任意 | `off` | [管理者用の GUI](#管理者用の-gui) の公開方法 |
+| `PORTAL_ADMIN_LISTEN`、`PORTAL_ADMIN_ALLOWED_SOURCES` | `separate-listener` | - | 待ち受けるアドレスと、許可する送信元 |
+| `PORTAL_ADMIN_ORIGIN` | 任意 | `https://<IP アドレス>:<ポート>` | 管理者がブラウザで開く URL |
+
+`.env.example` の `PVE_CA_FILE`、`PORTAL_DB`、`PORTAL_TLS_CERT`、`PORTAL_TLS_KEY` は、`deploy.sh` では使いません。`deploy.sh` は固定のパスを `portal.env` に書きます。`PORTAL_DEPLOY_ENV` は `.env` ではなく、`deploy.sh` を実行するときの環境変数です。
 
 ## 準備
 
@@ -86,6 +180,8 @@ pveum user token add vm-portal-ha@pve portal-ha --privsep 1 --expire 0
 pveum acl modify / --tokens 'vm-portal-ha@pve!portal-ha' --roles VmPortalHA --propagate 0
 ```
 
+権限マトリクスが有効期限を必須にしているのは `portal-vm` だけで、上の例の `portal-ha` は無期限です。期限を付けるときは `--expire` に Unix 時間を指定し、[トークンの期限](#トークンの期限)と同じように期限の前に更新します。
+
 動的配置は基盤側で設定します（REQ-306）。既存の設定を消さないよう、`pvesh get /cluster/options` で確認してから、他の項目も含めて指定します。
 
 ```sh
@@ -94,7 +190,7 @@ pvesh set /cluster/options --crs "ha=dynamic,ha-auto-rebalance=1"
 
 ## VM の作成
 
-`.env` の `PORTAL_VMID` にテスト用の範囲の外の ID を指定して実行します。表示された IP アドレスを、`PORTAL_SSH_TARGET=ops@<IP アドレス>` として `.env` に追加します。
+`.env` の `PORTAL_VMID` にテスト用の範囲の外の ID を指定して実行します。表示された IP アドレスを、`.env` の `PORTAL_SSH_TARGET` に `ops@<IP アドレス>` の形で設定します。環境が合わないときは[作成スクリプトの前提](#作成スクリプトの前提)を見てください。
 
 ```sh
 bash scripts/create_portal_vm.sh
@@ -108,9 +204,22 @@ bash scripts/create_portal_vm.sh
 bash scripts/deploy.sh
 ```
 
+### 配置
+
+| パス | 内容 | 作り直し |
+|---|---|---|
+| `/opt/vm-portal/releases/`、`/opt/vm-portal/current` | デプロイした版と、使用中の版へのリンク | デプロイで作り直せる |
+| `/opt/vm-portal/venv` | Python の依存関係 | デプロイで作り直せる |
+| `/etc/vm-portal/portal.env` | 設定とトークン | `.env` から作り直せる |
+| `/etc/vm-portal/tls.crt`、`tls.key` | 自己署名の証明書 | 作り直せる。プロキシへ渡した証明書の差し替えが要る |
+| `/etc/vm-portal/pve-root-ca.pem` | PVE の CA 証明書 | デプロイで取り直す |
+| `/var/lib/vm-portal/portal.sqlite3` | テナント、利用者、所有権、監査ログ | **作り直せない。** [バックアップ](#ポータルの-db-のバックアップと復元)が要る |
+
+サービスは systemd の `vm-portal` で、専用の利用者 `vm-portal` で動きます。
+
 ## テナントと利用者の登録
 
-ポータルの VM で実行します。ステップ1では、管理操作に画面を用意せず、この CLI だけで行います。
+ポータルの VM で、CLI を実行します。一部の操作は、[管理者用の GUI](#管理者用の-gui)（既定では出しません）でも行えます。
 
 ```sh
 sudo vm-portal-admin tenant-add テナント名
@@ -231,6 +340,77 @@ sudo vm-portal-admin network-allow vlan100 --tenant テナント名
 ```
 
 クォータの既定は 0 で、設定するまで VM を作成できません。割り当てた VM も VM 数、メモリ、ディスクの使用量に数えます。v0.1.0 から移行した VM はメモリとディスクが 0 のままなので、`vm-unassign` と `vm-assign` で登録し直します。
+
+## 更新と切り戻し
+
+更新の前に [DB のバックアップ](#ポータルの-db-のバックアップと復元)を取り、`deploy.sh` を実行します。サービスが再起動するので、接続中のコンソールは切れます。DB に足りない表と列は、起動時に追加されます。OS のパッケージは更新しないので、別に更新します。
+
+`deploy.sh` は前の版を `/opt/vm-portal/releases/` に残します。前の版へ戻すには、ポータルの VM で次を実行します。
+
+```sh
+RELEASE=/opt/vm-portal/releases/戻す版
+sudo systemctl stop vm-portal
+sudo /opt/vm-portal/venv/bin/pip install --require-hashes -r "$RELEASE/requirements.lock"
+sudo ln -sfn "$RELEASE" /opt/vm-portal/current
+sudo install -m 644 "$RELEASE/deploy/vm-portal.service" /etc/systemd/system/vm-portal.service
+sudo install -m 755 "$RELEASE/deploy/vm-portal-admin" /usr/local/bin/vm-portal-admin
+sudo systemctl daemon-reload
+sudo systemctl start vm-portal
+curl -sk -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8443/api/me
+```
+
+起動には数秒かかります。401 が返れば、ポータルは起動しています。
+
+- 検証環境で、`88c6aa2` から管理者用の GUI を加える前の `b75a964` へ、DB をそのままにして戻せることを確かめました（起動、応答、CLI の一覧）。画面の操作と、ほかの版の組み合わせは確かめていません。
+- 戻した版にない機能（管理者用の GUI など）は使えません。その後に直した不具合も元に戻ります。
+- 古い版は自動では消えません。`current` が指す版と、戻す可能性のある版を残して削除します。
+
+## ポータルの DB のバックアップと復元
+
+自動のバックアップはないので、管理者が取ります。**DB は WAL で動くので、サービスの動作中にファイルをコピーしません。** SQLite のバックアップ API を使います。ポータルの VM で実行します。
+
+```sh
+sudo install -d -m 700 -o root -g root /var/backups/vm-portal
+sudo python3 -c 'import os, sqlite3, sys
+os.umask(0o077)
+source = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+target = sqlite3.connect(sys.argv[2])
+source.backup(target)
+print(target.execute("PRAGMA integrity_check").fetchone()[0])
+' /var/lib/vm-portal/portal.sqlite3 "/var/backups/vm-portal/portal-$(date +%Y%m%d-%H%M%S).sqlite3"
+```
+
+`ok` と表示されれば完了です。サービスは止めません。バックアップには **TOTP の秘密（平文）とパスワードのハッシュ**が含まれるので、暗号化した別の場所へ移し、読める人を限ります。
+
+復元では、今の DB を退避してから置き換えます。
+
+```sh
+KEEP=/var/lib/vm-portal-before-restore-$(date +%Y%m%d-%H%M%S)
+sudo systemctl stop vm-portal
+sudo install -d -m 700 "$KEEP"
+sudo sh -c "mv /var/lib/vm-portal/portal.sqlite3* '$KEEP/'"
+sudo install -m 600 -o vm-portal -g vm-portal バックアップのパス /var/lib/vm-portal/portal.sqlite3
+sudo -u vm-portal python3 -c 'import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("DELETE FROM sessions")
+db.execute("DELETE FROM admin_sessions")
+db.commit()' /var/lib/vm-portal/portal.sqlite3
+sudo systemctl start vm-portal
+```
+
+**バックアップの後の変更はすべて元に戻ります。** PVE の VM は戻らないので、食い違いを管理者が直します。利用者からの接続を止めておき、次を確認してから開放します。
+
+| 項目 | 起きること | 対応 |
+|---|---|---|
+| 無効化や削除をした利用者と管理者、変えたパスワードと TOTP | **元の状態に戻り、ログインできることがある** | 退避した DB の監査ログを見て、操作し直す |
+| モード、ロール、割り当て、紐付け、上限 | 元に戻る | 同上 |
+| バックアップの後に作った VM | 所有者の記録がなく、利用者に見えない | `vm-assign` で割り当てる。割り当てた VM として扱うので、利用者による削除とステップ 3 の操作はできない |
+| バックアップの後に削除した VM | 記録が残り、使用量に数える | `vm-unassign` で解除する |
+| バックアップの時点で途中だった処理 | 「作成中」「実行中」などに戻る | [結果が不明な作成と削除](#結果が不明な作成と削除)などの手順に従う |
+| 利用者のスナップショット、バックアップ、ルール | 後から作ったものの記録がなくなる | PVE に残ったものを確認して片付ける |
+| 監査ログ | バックアップの後の記録が、使用中の DB からなくなる | **退避した DB を保管する** |
+
+検証環境で、動作中のバックアップ、復元、復元後の起動と応答、バックアップの後の変更が消えること、セッションが消えることを確かめました。VM を失ったときは、VM を作ってデプロイしてから復元します。この手順と、上の表の食い違いの解消は確かめていません。
 
 ## テスト
 
